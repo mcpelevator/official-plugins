@@ -2,11 +2,10 @@
 name = "official-plugin-build-tools"
 version = "0.0.0"
 requires-python = ">=3.10"
-dependencies = ["mcpelevator-recipe", "mcpe-plugin-publisher"]
+dependencies = ["mcpelevator-recipe[publisher]"]
 
 [tool.uv]
 package = false
 
 [tool.uv.sources]
-mcpe-plugin-publisher = { git = "https://github.com/pacnpal/mcpelevator-plugin-template.git", branch = "codex/authoring-sdk-lock", subdirectory = "tooling" }
-mcpelevator-recipe = { git = "https://github.com/pacnpal/mcpelevator.git", branch = "feat/independent-exposure-controllers", subdirectory = "backend/sdk" }
+mcpelevator-recipe = { git = "https://github.com/pacnpal/mcpelevator.git", rev = "7f6dd8a17cef8e64de202c4577a3397b1bdc19a1", subdirectory = "backend/sdk" }

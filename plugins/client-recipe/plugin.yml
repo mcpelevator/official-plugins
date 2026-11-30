@@ -1,4 +1,4 @@
-namespace: io.github.pacnpal
+namespace: org.mcpelevator
 name: client-recipe
 version: 0.1.0
 summary: Adds endpoint URL and token-placeholder fields to Add to client.

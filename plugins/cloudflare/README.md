@@ -15,7 +15,7 @@ Saving reserves the hostname immediately and closes all undeclared routes on it,
 
 ### Build the distribution
 
-From the root of this publisher repository, the build reads `plugins/cloudflare/plugin.yaml` and embeds the worker through the locked author SDK.
+From the root of this publisher repository, the build reads `plugins/cloudflare/plugin.yml` and embeds the worker through the locked author SDK.
 
 ```sh
 ./pack cloudflare

@@ -3,32 +3,25 @@ revision = 5
 requires-python = ">=3.10"
 
 [[package]]
-name = "mcpe-plugin-publisher"
-version = "0.1.0"
-source = { git = "https://github.com/pacnpal/mcpelevator-plugin-template.git?subdirectory=tooling&branch=codex%2Fauthoring-sdk-lock#57e4ba4ccbbb2872d953adf29243a5beeac79263" }
-dependencies = [
-    { name = "pyyaml" },
-]
-
-[[package]]
 name = "mcpelevator-recipe"
 version = "0.1.0"
-source = { git = "https://github.com/pacnpal/mcpelevator.git?subdirectory=backend%2Fsdk&branch=feat%2Findependent-exposure-controllers#1c58051b8ab55fef3aef1fdcb42d58ac1ea61c49" }
+source = { git = "https://github.com/pacnpal/mcpelevator.git?subdirectory=backend%2Fsdk&rev=7f6dd8a17cef8e64de202c4577a3397b1bdc19a1#7f6dd8a17cef8e64de202c4577a3397b1bdc19a1" }
+
+[package.optional-dependencies]
+publisher = [
+    { name = "pyyaml" },
+]
 
 [[package]]
 name = "official-plugin-build-tools"
 version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "mcpe-plugin-publisher" },
-    { name = "mcpelevator-recipe" },
+    { name = "mcpelevator-recipe", extra = ["publisher"] },
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "mcpe-plugin-publisher", git = "https://github.com/pacnpal/mcpelevator-plugin-template.git?subdirectory=tooling&branch=codex%2Fauthoring-sdk-lock" },
-    { name = "mcpelevator-recipe", git = "https://github.com/pacnpal/mcpelevator.git?subdirectory=backend%2Fsdk&branch=feat%2Findependent-exposure-controllers" },
-]
+requires-dist = [{ name = "mcpelevator-recipe", extras = ["publisher"], git = "https://github.com/pacnpal/mcpelevator.git?subdirectory=backend%2Fsdk&rev=7f6dd8a17cef8e64de202c4577a3397b1bdc19a1" }]
 
 [[package]]
 name = "pyyaml"

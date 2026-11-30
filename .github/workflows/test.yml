@@ -12,10 +12,12 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
       - name: Build each plugin and run its tests
         run: |
-          for manifest in plugins/*/plugin.yaml; do
-            directory=$(dirname "$manifest")
-            ./pack "$(basename "$directory")"
+          names=$(uv run --locked mcpe-plugin list)
+          test -n "$names"
+          while IFS= read -r name; do
+            directory=$(uv run --locked mcpe-plugin directory -- "$name")
+            ./pack "$name"
             if [[ -d "$directory/tests" ]]; then
               uv run --locked python -m unittest discover -s "$directory/tests" -v
             fi
-          done
+          done <<< "$names"
