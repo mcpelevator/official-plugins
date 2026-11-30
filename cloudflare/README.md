@@ -13,9 +13,9 @@ This standalone plugin publishes selected MCP endpoints through one existing rem
 
 Saving reserves the hostname immediately and closes all undeclared routes on it, including the dashboard, REST mirrors, and control API. Use a public hostname dedicated to these MCP routes. Existing wildcard Access apps that cover a native bearer path must be narrowed by their administrator. The plugin keeps the origin closed during that conflict.
 
-### Build the distribution
+### Export for an offline gateway
 
-From the root of this publisher repository, the build reads `cloudflare/plugin.yml` and embeds the worker through the locked author SDK.
+From the root of this publisher repository, the optional SDK export reads `cloudflare/plugin.yml` and embeds the worker it names.
 
 ```sh
 ./pack cloudflare
@@ -23,7 +23,7 @@ python3 -m unittest discover -s cloudflare/tests -v
 shasum -a 256 dist/cloudflare/plugin.mcpe.json
 ```
 
-This release imports the [original plugin implementation and qualification suite](https://github.com/mcpelevator/mcpelevator/tree/1beb4ee0e7521f28155c219adf3a4955e694e0a5/integrations/cloudflare). Its source, metadata, issues and future releases live here.
+This plugin originated in the [original plugin implementation and qualification suite](https://github.com/mcpelevator/mcpelevator/tree/1beb4ee0e7521f28155c219adf3a4955e694e0a5/integrations/cloudflare). Its YAML, worker, issues and updates live in this repository.
 
 The resulting JSON includes the Python worker and SDK adapter. Installing the JSON requires neither an SDK installation on the gateway nor a Cloudflare dependency in its environment.
 
