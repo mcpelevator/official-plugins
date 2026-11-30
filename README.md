@@ -1,30 +1,24 @@
 # Official mcpelevator plugins
 
-This public repository hosts first-party plugins. Each plugin has its own directory directly under the repository root and one authoring file named `plugin.yml`. Name, version, namespace, description, license, support link, grants, dependencies and contribution settings belong there. A worker or guide lives beside its descriptor.
+Install from **Settings → Plugins → Install from GitHub**. Enter `mcpelevator/official-plugins`, choose **Find plugins**, then select a plugin and **Stage for review**. Review its version, requested permissions and publisher before approving it.
 
-| Plugin | Purpose | Requirements |
-|---|---|---|
-| [Cloudflare](cloudflare/README.md) | Manage one Cloudflare Tunnel and Access hostname for selected servers and groups. | A gateway with `exposure.controller@1` and package-scoped release support. |
-| [Client recipe](client-recipe/plugin.yml) | Add endpoint URL and credential placeholder fields in Add to client. | Static recipe used to verify discovery, staging and local approval. The historical [pilot listing](https://github.com/mcpelevator/plugin-registry/blob/main/entries/io.github.pacnpal/client-recipe/0.1.0.json) records the original publisher release. |
+| Plugin | Install manifest | Files used |
+| --- | --- | --- |
+| Cloudflare Tunnel and Access | [cloudflare/plugin.yml](cloudflare/plugin.yml) | The YAML defines setup, permissions and the controller. Its `worker` field loads [plugin.py](cloudflare/plugin.py). [Setup guide](cloudflare/README.md) |
+| Client recipe | [client-recipe/plugin.yml](client-recipe/plugin.yml) | The YAML defines the endpoint URL and credential placeholder for Add to client. This plugin is entirely static. |
 
-## Work on a plugin
+## Publish and update
 
-Install Git, Python and uv. From the repository root, list and build the plugin you want.
+Keep each plugin in a top-level folder. Give it one YAML descriptor with a unique name, namespace, three-part version, summary, license, support URL and SDK manifest. Reference a worker or skill guide by a path relative to that YAML. Other plugins in the repository can use their own version numbers.
+
+To publish, merge the YAML and its referenced files into the default branch. To update a plugin, change the files and bump its version in the same change. Administrators can then use **Check for updates**. The running version stays active until they approve the new package. Submit this repository URL to request registry review for each new version. [Community submission guide](https://github.com/mcpelevator/plugin-registry/blob/main/CONTRIBUTING.md)
+
+## Local development
 
 ```sh
-uv run --locked mcpe-plugin list
 ./pack cloudflare
 ./pack client-recipe
-uv run --locked python -m unittest discover -s cloudflare/tests -v
+python3 -m unittest discover -s cloudflare/tests -v
 ```
 
-Each pack command writes `dist/<name>/plugin.mcpe.json`. The SDK packs the manifest and any worker or guide selected in YAML. CI builds each descriptor independently. For a worker or another wire manifest, the packer also checks the resulting bytes with the data-only verifier from the locked authoring SDK revision. It caches that checkout locally on first use.
-
-## Publish a version
-
-1. Edit the selected plugin's YAML and source. Bump its three-part version, test it, and merge your change to the default branch.
-2. Open **Actions → Publish plugin → Run workflow**. Enter the plugin name from YAML, for example `cloudflare`. The workflow builds and tests only that plugin, drafts a release at the exact source commit, attaches its verified package, and publishes it. Release immutability is enabled on this repository.
-3. Give administrators this repository URL. In Settings they can select the plugin and version. Tags have the form `<name>-v<version>`. Two plugins can both publish version `0.2.0` because their names distinguish the tags.
-4. Submit this repository URL to the community registry for per-version review. The registry verifies the actual asset and its provenance. A local administrator reviews the digest and grants before enabling it. [Community submission guide](https://github.com/mcpelevator/plugin-registry/blob/main/CONTRIBUTING.md)
-
-Add another plugin by creating `<name>/plugin.yml` and its implementation and tests. The workflows discover directories or take a plugin name as input. The existing published bytes and history for other plugins stay intact.
+The optional pack command creates `dist/<name>/plugin.mcpe.json` for an offline installation. Normal GitHub installation reads the YAML and referenced files directly.
