@@ -18,7 +18,7 @@ uv run --locked mcpe-plugin list
 uv run --locked python -m unittest discover -s plugins/cloudflare/tests -v
 ```
 
-Each pack command writes `dist/<name>/plugin.mcpe.json`. The SDK packs the manifest and any worker or guide selected in YAML. CI builds each descriptor independently.
+Each pack command writes `dist/<name>/plugin.mcpe.json`. The SDK packs the manifest and any worker or guide selected in YAML. CI builds each descriptor independently. For a worker or another wire manifest, the packer also checks the resulting bytes with the data-only verifier from the locked authoring SDK revision. It caches that checkout locally on first use.
 
 ## Publish a version
 
