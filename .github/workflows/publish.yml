@@ -1,0 +1,15 @@
+name: Publish plugin
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Plugin directory name under plugins/
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  publish:
+    uses: pacnpal/mcpelevator-plugin-template/.github/workflows/publish.yml@57e4ba4ccbbb2872d953adf29243a5beeac79263
+    with:
+      plugin: ${{ inputs.plugin }}
