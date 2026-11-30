@@ -5,7 +5,7 @@ requires-python = ">=3.10"
 [[package]]
 name = "mcpelevator-recipe"
 version = "0.1.0"
-source = { git = "https://github.com/pacnpal/mcpelevator.git?subdirectory=backend%2Fsdk&rev=7f6dd8a17cef8e64de202c4577a3397b1bdc19a1#7f6dd8a17cef8e64de202c4577a3397b1bdc19a1" }
+source = { git = "https://github.com/mcpelevator/mcpelevator.git?subdirectory=backend%2Fsdk&rev=7f6dd8a17cef8e64de202c4577a3397b1bdc19a1#7f6dd8a17cef8e64de202c4577a3397b1bdc19a1" }
 
 [package.optional-dependencies]
 publisher = [
@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcpelevator-recipe", extras = ["publisher"], git = "https://github.com/pacnpal/mcpelevator.git?subdirectory=backend%2Fsdk&rev=7f6dd8a17cef8e64de202c4577a3397b1bdc19a1" }]
+requires-dist = [{ name = "mcpelevator-recipe", extras = ["publisher"], git = "https://github.com/mcpelevator/mcpelevator.git?subdirectory=backend%2Fsdk&rev=7f6dd8a17cef8e64de202c4577a3397b1bdc19a1" }]
 
 [[package]]
 name = "pyyaml"

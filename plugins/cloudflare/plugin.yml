@@ -3,7 +3,7 @@ name: cloudflare
 version: 0.2.0
 summary: Manage Cloudflare Tunnel and Access for selected MCP servers and groups.
 license: MIT
-support: https://github.com/pacnpal/mcpelevator-official-plugins/issues
+support: https://github.com/mcpelevator/official-plugins/issues
 worker: plugin.py
 manifest:
   manifestVersion: 1

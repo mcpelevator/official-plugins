@@ -4,7 +4,7 @@ This standalone plugin publishes selected MCP endpoints through one existing rem
 
 ## Install
 
-1. Use a gateway with the exposure-controller contract and package-scoped GitHub releases. Support is tracked in [mcpelevator #475](https://github.com/pacnpal/mcpelevator/pull/475). Use **Settings → Plugins → Install from GitHub** and select the [Cloudflare release](https://github.com/pacnpal/mcpelevator-official-plugins/releases/tag/cloudflare-v0.2.0).
+1. Use a gateway with the exposure-controller contract and package-scoped GitHub releases. Support is tracked in [mcpelevator #475](https://github.com/mcpelevator/mcpelevator/pull/475). Open **Settings → Plugins → Install from GitHub**, enter `mcpelevator/official-plugins`, choose **Find plugins**, and select the [Cloudflare release](https://github.com/mcpelevator/official-plugins/releases/tag/cloudflare-v0.2.0).
 2. Stage the asset, compare its SHA-256 and six requested grants, and review that the worker runs with the gateway OS identity. For offline use, download the immutable asset and mount it read-only as `<MCPE_DATA_DIR>/plugins/org.mcpelevator/cloudflare.json`.
 3. Choose **Approve and enable**, then **Manage integration**. Use loopback or a separate management origin throughout setup.
 4. In **Connection**, enter the dedicated public hostname, account ID, DNS zone ID and trusted team hostname, for example `acme.cloudflareaccess.com`. Choose **Connect with Cloudflare** as described below, or enter a scoped API token and select **Save and reconcile**. Then choose **Discover resources**. Return to Connection, choose the tunnel ID and enter the origin URL reachable from its running connector. If mcpelevator and cloudflared run in different containers, use the gateway's container DNS name instead of loopback.
@@ -23,7 +23,7 @@ uv run --locked python -m unittest discover -s plugins/cloudflare/tests -v
 shasum -a 256 dist/cloudflare/plugin.mcpe.json
 ```
 
-This release imports the [original plugin implementation and qualification suite](https://github.com/pacnpal/mcpelevator/tree/1beb4ee0e7521f28155c219adf3a4955e694e0a5/integrations/cloudflare). Its source, metadata, issues and future releases live here.
+This release imports the [original plugin implementation and qualification suite](https://github.com/mcpelevator/mcpelevator/tree/1beb4ee0e7521f28155c219adf3a4955e694e0a5/integrations/cloudflare). Its source, metadata, issues and future releases live here.
 
 The resulting JSON includes the Python worker and SDK adapter. Installing the JSON requires neither an SDK installation on the gateway nor a Cloudflare dependency in its environment.
 

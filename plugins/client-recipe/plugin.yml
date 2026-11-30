@@ -3,7 +3,7 @@ name: client-recipe
 version: 0.1.0
 summary: Adds endpoint URL and token-placeholder fields to Add to client.
 license: MIT
-support: https://github.com/pacnpal/mcpelevator-official-plugins/issues
+support: https://github.com/mcpelevator/official-plugins/issues
 manifest:
   kind: client.recipe@1
   urlField: url

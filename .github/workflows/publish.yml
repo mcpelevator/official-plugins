@@ -10,6 +10,6 @@ permissions:
   contents: write
 jobs:
   publish:
-    uses: pacnpal/mcpelevator-plugin-template/.github/workflows/publish.yml@abf442e670a00c2658756095077485504b2d3fe5
+    uses: mcpelevator/plugin-template/.github/workflows/publish.yml@abf442e670a00c2658756095077485504b2d3fe5
     with:
       plugin: ${{ inputs.plugin }}
