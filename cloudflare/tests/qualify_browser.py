@@ -29,7 +29,7 @@ def test_dashboard_account_consent(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "frontend_dir", Path(os.environ["MCPE_HOST_CHECKOUT"]) / "frontend/build")
     folder = tmp_path / "plugins/org.mcpelevator"
     folder.mkdir(parents=True)
-    publisher = PLUGIN.parents[1]
+    publisher = PLUGIN.parent
     subprocess.run([publisher / "pack", "cloudflare"], cwd=publisher, check=True)
     bundle = (publisher / "dist/cloudflare/plugin.mcpe.json").read_bytes()
     (folder / "cloudflare.json").write_bytes(bundle)

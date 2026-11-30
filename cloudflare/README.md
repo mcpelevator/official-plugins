@@ -15,11 +15,11 @@ Saving reserves the hostname immediately and closes all undeclared routes on it,
 
 ### Build the distribution
 
-From the root of this publisher repository, the build reads `plugins/cloudflare/plugin.yml` and embeds the worker through the locked author SDK.
+From the root of this publisher repository, the build reads `cloudflare/plugin.yml` and embeds the worker through the locked author SDK.
 
 ```sh
 ./pack cloudflare
-uv run --locked python -m unittest discover -s plugins/cloudflare/tests -v
+uv run --locked python -m unittest discover -s cloudflare/tests -v
 shasum -a 256 dist/cloudflare/plugin.mcpe.json
 ```
 
@@ -108,7 +108,7 @@ To issue a token, enter a fresh name and approve issuance. Retrieve its client I
 ```sh
 # Run from the publisher repo, with a compatible gateway source checkout available.
 export MCPE_HOST_CHECKOUT=/absolute/path/to/mcpelevator
-provider_tests="$PWD/plugins/cloudflare/tests"
+provider_tests="$PWD/cloudflare/tests"
 cd "$MCPE_HOST_CHECKOUT/backend"
 uv sync --frozen --extra dev
 PYTHONPATH=tests:. uv run pytest -p conftest -q "$provider_tests/qualify_install.py"

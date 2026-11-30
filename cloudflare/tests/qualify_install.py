@@ -88,7 +88,7 @@ def test_clean_install_same_bridge_and_removal(tmp_path, monkeypatch, account_oa
     folder = tmp_path / "plugins" / "org.mcpelevator"
     folder.mkdir(parents=True)
     bundle = folder / "cloudflare.json"
-    publisher = PLUGIN.parents[1]
+    publisher = PLUGIN.parent
     subprocess.run([publisher / "pack", "cloudflare"], cwd=publisher, check=True)
     bundle.write_bytes((publisher / "dist/cloudflare/plugin.mcpe.json").read_bytes())
     cloud = FakeCloud()
