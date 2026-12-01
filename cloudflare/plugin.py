@@ -607,6 +607,8 @@ class Manager:
             )
             if review:
                 return None, review
+            if saved.get("id") != ident:
+                saved = {"created": False}
             saved.update(id=ident, links=existing_policy_ids, url=domain)
             self.ownership[key] = saved
             return None, self.result("progress", "Application management approved.")
@@ -692,19 +694,12 @@ class Manager:
             and set(references(current)) == set(saved.get("links", [])),
             "Retired application has externally changed destinations or policies. Review it in Cloudflare.",
         )
+        message = f"Delete plugin-created Access application {match['id']} at {saved['url']}."
         if saved.get("initialSettings") != extra_app_settings(current):
-            review = self.review(
-                key,
-                f"Retire plugin-created application {match['id']} with administrator-edited settings.",
-                current,
-            )
-            if review:
-                return review
-        if self.action != "sync":
-            return self.result(
-                "progress",
-                f"Remove plugin-created application {match['id']} after its origin route closed.",
-            )
+            message += " Its administrator-maintained settings have changed."
+        review = self.review(key, message, current)
+        if review:
+            return review
         self.api.call("DELETE", path)
         del self.ownership[key]
         return self.result("progress", "Retired the plugin-created Access application.")

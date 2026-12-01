@@ -85,6 +85,25 @@ class Reconciliation(unittest.TestCase):
         self.targets = {}
         self.assertEqual(self.converge()["endpoints"], [])
 
+    def test_removing_owned_application_requires_current_delete_approval(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        app, = self.cloud.collections[APP].values()
+        self.targets.clear()
+        review = self.step()
+        self.assertEqual(review["status"], "review")
+        self.assertIn(app["id"], review["message"])
+        self.assertIn("delete", review["message"].lower())
+        self.assertIn(app["id"], self.cloud.collections[APP])
+        self.assertFalse(review.get("endpoints"))
+        app["session_duration"] = "2h"
+        changed = self.step(approval=review["review"])
+        self.assertEqual(changed["status"], "review")
+        self.assertNotEqual(changed["review"], review["review"])
+        self.assertIn(app["id"], self.cloud.collections[APP])
+        self.step(approval=changed["review"])
+        self.assertNotIn(app["id"], self.cloud.collections[APP])
+
     def test_existing_app_requires_fresh_approval_and_survives_removal(self):
         url = HOST + "/access/s/example/mcp"
         existing = self.cloud.call(
@@ -117,6 +136,23 @@ class Reconciliation(unittest.TestCase):
         self.targets.clear()
         self.converge()
         self.assertIn(existing["id"], self.cloud.collections[APP])
+
+    def test_adopted_replacement_of_created_application_survives_removal(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        created, = self.cloud.collections[APP].values()
+        self.cloud.call("DELETE", APP + "/" + created["id"])
+        replacement = self.cloud.call("POST", APP, {
+            "name": "Administrator replacement", "type": "self_hosted",
+            "domain": created["domain"], "policies": [],
+        })
+        review = self.step()
+        self.assertIn(replacement["id"], review["message"])
+        self.assertEqual(review["status"], "review")
+        self.converge()
+        self.targets.clear()
+        self.converge()
+        self.assertIn(replacement["id"], self.cloud.collections[APP])
 
     def test_conflicting_native_app_and_dns_block_without_replacing(self):
         self.cloud.call(
