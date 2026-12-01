@@ -108,6 +108,18 @@ class Reconciliation(unittest.TestCase):
         self.step(approval=changed["review"])
         self.assertNotIn(app["id"], self.cloud.collections[APP])
 
+    def test_legacy_checkpoint_without_id_bound_creation_evidence_retains_the_app(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        app, = self.cloud.collections[APP].values()
+        # 0.3.0 kept this flag when a replacement ID was adopted at the same URL.
+        self.state["resources"]["app:id1"] = {
+            "id": app["id"], "created": True, "url": app["domain"], "links": app["policies"],
+        }
+        self.targets.clear()
+        self.converge()
+        self.assertIn(app["id"], self.cloud.collections[APP])
+
     def test_existing_app_requires_fresh_approval_and_survives_removal(self):
         url = HOST + "/access/s/example/mcp"
         existing = self.cloud.call(

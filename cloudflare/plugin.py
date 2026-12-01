@@ -263,7 +263,7 @@ class Manager:
             "created": not existing or saved.get("created", False),
         }
         if key.startswith("app:") and method == "POST":
-            self.ownership[key].update(url=body["domain"], links=body["policies"])
+            self.ownership[key].update(createdId=identity, url=body["domain"], links=body["policies"])
         return self.result("progress", description)
 
     def tunnels(self):
@@ -770,8 +770,12 @@ class Manager:
         saved = self.ownership[key]
         match = next((a for a in self.apps if a["id"] == saved["id"]), None)
         if not match or not saved.get("created"):
-            # Adopted applications and their historical protection stay in place.
             return None
+        if saved.get("createdId") != match["id"]:
+            # Older checkpoints could transfer their created flag across adoption.
+            saved["created"] = False
+            return self.result("progress", f"Retained Access application {match['id']}. "
+                               "Its legacy checkpoint lacks ID-bound creation evidence.")
         path = self.account + "/access/apps/" + checked_id(match["id"])
         current = self.api.call("GET", path)
         check(
