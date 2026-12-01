@@ -13,6 +13,7 @@ class Reconciliation(unittest.TestCase):
     def setUp(self):
         self.cloud = FakeCloud()
         self.state = {}
+        self.continuation = ""
         self.config = dict(CONFIG)
         self.registry = {
             "id1": {"path": "/s/example/mcp"},
@@ -31,7 +32,10 @@ class Reconciliation(unittest.TestCase):
                 self.state,
                 approval,
                 {"apiToken": "fixture-api-token"},
+                continuation=self.continuation if action == "sync" else "",
             )
+        if action == "sync":
+            self.continuation = outcome.get("continuation", "")
         self.state = json.loads(json.dumps(outcome["state"]))
         return outcome
 
@@ -194,7 +198,7 @@ class Reconciliation(unittest.TestCase):
             APP,
             {"name": "global", "domain": HOST, "type": "self_hosted", "policies": []},
         )
-        for _ in range(6):
+        for _ in range(12):
             result = self.step()
             if result["status"] == "blocked":
                 break
@@ -226,6 +230,31 @@ class Reconciliation(unittest.TestCase):
         self.config.update(newToken="", revokeToken=token["id"])
         self.converge()
         self.assertFalse(self.cloud.collections[TOKEN])
+
+    def test_interrupted_service_token_issuance_never_reissues_a_one_time_secret(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        self.config["newToken"] = "rotation"
+        consent = self.step()
+        self.assertEqual(consent["status"], "review")
+        prepared = self.step(approval=consent["review"])
+        self.assertFalse(self.cloud.collections[TOKEN], "Approval must checkpoint before issuing a token")
+        self.assertTrue(prepared["continuation"])
+        checkpoint = self.state
+        issued = self.step()
+        self.assertEqual(len(issued["outputs"]), 1)
+        self.state = checkpoint
+        original = self.cloud.listing
+        with patch.object(self.cloud, "listing", side_effect=lambda path, **q: [] if path == TOKEN else original(path, **q)):
+            uncertain = self.step(approval=consent["review"])
+            self.assertEqual(uncertain["status"], "review")
+            self.assertIn("previous create", uncertain["message"].lower())
+        recovered = self.step()
+        self.assertEqual(recovered["status"], "review")
+        self.assertIn("one-time secret", recovered["message"].lower())
+        self.assertFalse(recovered.get("outputs"))
+        self.converge()
+        self.assertEqual(len(self.cloud.collections[TOKEN]), 1)
 
     def test_service_token_adoption_tracks_the_reviewed_client_identity(self):
         self.targets = {"id1": "oauth"}
@@ -307,6 +336,31 @@ class Reconciliation(unittest.TestCase):
         self.assertIn("Policy " + policy["id"] + " · Include selectors: 1 removed, 1 added", changes)
         self.assertNotIn("new-identity@example.test", changes)
         self.assertNotIn(CONFIG["emails"], changes)
+
+    def test_prepared_create_is_not_replayed_while_inventory_lags(self):
+        self.targets = {"id1": "oauth"}
+        for _ in range(25):
+            step = self.step()
+            if step["status"] == "review":
+                step = self.step(approval=step["review"])
+            if step.get("continuation") and "application" in step["message"].lower():
+                break
+            self.assertNotEqual(step["status"], "ready", "Application created without a durable intent")
+        self.assertTrue(step["continuation"])
+        self.assertFalse(self.cloud.collections[APP])
+        # The external create succeeded, but its worker response was lost.
+        checkpoint = self.state
+        self.step()
+        self.state = checkpoint
+        original = self.cloud.listing
+        with patch.object(self.cloud, "listing", side_effect=lambda path, **q: [] if path == APP else original(path, **q)):
+            uncertain = self.step()
+            self.assertEqual(uncertain["status"], "review")
+            self.assertIn("previous create", uncertain["message"].lower())
+            self.assertEqual(len(self.cloud.collections[APP]), 1)
+        self.assertIn("Adopt application", self.step()["message"])
+        self.converge()
+        self.assertEqual(len(self.cloud.collections[APP]), 1)
 
     def test_shared_policy_is_preserved(self):
         self.converge()

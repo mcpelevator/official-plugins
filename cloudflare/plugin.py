@@ -5,6 +5,7 @@ import fnmatch
 import hashlib
 import json
 import re
+import secrets
 from datetime import UTC, datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -167,13 +168,15 @@ class Manager:
     """Each invocation checkpoints at most one external mutation, then reads back next pass."""
 
     def __init__(
-        self, api, action, hostname, config, targets, registry, state, approval
+        self, api, action, hostname, config, targets, registry, state, approval, continuation
     ):
         self.api, self.action, self.host, self.config = api, action, hostname, config
         self.targets, self.registry = targets, registry
         self.state = copy.deepcopy(state)
         self.ownership = self.state.setdefault("resources", {})
         self.approval = approval
+        self.continuation = continuation
+        self.creates = self.state.setdefault("pendingCreates", {})
         self.account = None
         self.choices = {}
         self.changes = []
@@ -214,6 +217,26 @@ class Manager:
             return self.result("review", description, review=fingerprint)
         return None
 
+    def prepare_create(self, key, path, body, description, *, manual=False):
+        intent = digest([self.account, self.host, key, path, body])
+        previous = self.creates.get(key)
+        if previous and previous["intent"] == intent and self.continuation == previous["continuation"]:
+            return None
+        if previous:
+            message = "Check Cloudflare for the previous create before approving another attempt. " + description
+            review = self.review(key, message, [previous, intent])
+            if review:
+                return review
+        elif manual:
+            review = self.review(key, description, intent)
+            if review:
+                return review
+        if self.action != "sync":
+            return self.result("progress", description)
+        continuation = secrets.token_hex(32)
+        self.creates[key] = {"intent": intent, "continuation": continuation}
+        return self.result("progress", "Prepared: " + description, continuation=continuation)
+
     def change(
         self, key, method, path, body, description, *, existing=None, manual=False
     ):
@@ -227,8 +250,13 @@ class Manager:
                 return pending
         if self.action != "sync":
             return self.result("progress", description)
+        if method == "POST":
+            prepared = self.prepare_create(key, path, body, description)
+            if prepared:
+                return prepared
         response = self.api.call(method, path, body)
         identity = checked_id((response or {}).get("id") or current_id)
+        self.creates.pop(key, None)
         self.ownership[key] = {
             **saved,
             "id": identity,
@@ -330,23 +358,29 @@ class Manager:
                     "Service token expired. Choose a replacement token or issue a new name.",
                 )
             if self.ownership.get(key, {}).get("id") != token["id"]:
+                message = f"Authorize existing service token {token['id']} for selected OAuth endpoints."
+                if key in self.creates:
+                    message += " Its one-time secret cannot be recovered. Choose a new name if you need a replacement."
                 review = self.review(
                     key,
-                    f"Authorize existing service token {token['id']} for selected OAuth endpoints.",
+                    message,
                     [token["id"], token["name"], token["client_id"], token.get("expires_at")],
                 )
                 if review:
                     return None, review
                 self.ownership[key] = {"id": token["id"], "created": False}
+                self.creates.pop(key, None)
                 return None, self.result("progress", "Service token adopted.")
             return token, None
         check(not ident, "Selected service token is unavailable.")
-        review = self.review(
-            key, f"Issue one new service token named {name} for 720 hours.", name
+        body = {"name": name, "duration": "720h"}
+        prepared = self.prepare_create(
+            key, path, body, f"Issue one new service token named {name} for 720 hours.", manual=True
         )
-        if review:
-            return None, review
-        token = self.api.call("POST", path, {"name": name, "duration": "720h"})
+        if prepared:
+            return None, prepared
+        token = self.api.call("POST", path, body)
+        self.creates.pop(key, None)
         self.ownership[key] = {"id": checked_id(token["id"]), "created": True}
         credentials = {k: token[k] for k in ("client_id", "client_secret")}
         return None, self.result(
@@ -393,6 +427,7 @@ class Manager:
             if review:
                 return None, review
             self.ownership[key] = {"id": ident, "created": False}
+            self.creates.pop(key, None)
             return None, self.result("progress", "Policy adopted.")
         for field in ("require", "exclude"):
             wanted[field] = current.get(field, [])
@@ -546,6 +581,7 @@ class Manager:
                     f"Repair owned DNS record {record['id']}.",
                     existing=record,
                 )
+            self.creates.pop("dns:" + zone, None)
         else:
             return self.change(
                 "dns:" + zone,
@@ -659,6 +695,7 @@ class Manager:
                 saved = {"created": False}
             saved.update(id=ident, links=existing_policy_ids, url=domain)
             self.ownership[key] = saved
+            self.creates.pop(key, None)
             return None, self.result("progress", "Application management approved.")
         if changed:
             if self.action != "sync":
@@ -906,7 +943,7 @@ class Manager:
 
 
 def reconcile(
-    action, hostname, config, targets, registry, state, approval, credentials
+    action, hostname, config, targets, registry, state, approval, credentials, continuation=""
 ):
     try:
         manager = Manager(
@@ -918,6 +955,7 @@ def reconcile(
             registry,
             state,
             approval,
+            continuation,
         )
         result = manager.reconcile()
         if action == "preview" or result["status"] == "review":

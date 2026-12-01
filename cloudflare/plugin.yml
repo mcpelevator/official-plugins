@@ -21,6 +21,7 @@ manifest:
     point: exposure.controller@1
     title: Cloudflare Tunnel and Access
     interval: 60
+    continuationVersion: 1
     hostnameOptionsFrom: zone
     modes:
       bearer: Native bearer

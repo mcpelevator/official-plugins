@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import socket
-import subprocess
 import threading
 import time
 from html import escape
@@ -19,9 +18,7 @@ from app.main import create_app
 from app.plugins import controller_oauth
 from playwright.sync_api import sync_playwright
 from fake_cloud import ACCOUNT, ZONE, FakeCloud
-from qualify_install import fixture_worker
-
-PLUGIN = Path(__file__).resolve().parents[1]
+from qualify_install import fixture_worker, pack_for_host
 
 
 def test_dashboard_account_consent(tmp_path, monkeypatch):
@@ -31,9 +28,7 @@ def test_dashboard_account_consent(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "frontend_dir", Path(os.environ["MCPE_HOST_CHECKOUT"]) / "frontend/build")
     folder = tmp_path / "plugins/org.mcpelevator"
     folder.mkdir(parents=True)
-    publisher = PLUGIN.parent
-    subprocess.run([publisher / "pack", "cloudflare"], cwd=publisher, check=True)
-    bundle = (publisher / "dist/cloudflare/plugin.mcpe.json").read_bytes()
+    bundle = pack_for_host(tmp_path)
     (folder / "cloudflare.json").write_bytes(bundle)
     profile = json.loads(bundle)["contributes"][0]["oauth"]
 
