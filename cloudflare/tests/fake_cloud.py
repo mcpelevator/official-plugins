@@ -43,6 +43,11 @@ class FakeCloud:
         self.writes = []
 
     def listing(self, path, **params):
+        if path == "/accounts":
+            return [{"id": ACCOUNT, "name": "Example account"}]
+        if path == "/zones":
+            assert params["account.id"] == ACCOUNT
+            return [{"id": ZONE, "name": "example.test", "account": {"id": ACCOUNT}}]
         if path == BASE + "/cfd_tunnel":
             return [{"id": TUNNEL, "remote_config": True, "name": "Existing tunnel"}]
         rows = self.collections[path].values()
@@ -53,6 +58,9 @@ class FakeCloud:
     def call(self, method, path, body=None):
         if method != "GET":
             self.writes.append((method, path))
+        if path == BASE + "/access/organizations":
+            assert method == "GET"
+            return {"auth_domain": CONFIG["team"]}
         if path == TUNNEL_PATH:
             if method == "PUT":
                 self.config = {

@@ -7,7 +7,7 @@ This standalone plugin publishes selected MCP endpoints through one existing rem
 1. Open **Settings → Plugins → Install from GitHub**, enter `mcpelevator/official-plugins`, choose **Find plugins**, and select **org.mcpelevator/cloudflare**. [Install manifest](plugin.yml)
 2. Stage the plugin, compare its digest and six requested grants, and review that its worker runs with the gateway OS identity. For offline use, run `./pack cloudflare` from the repository root and mount `dist/cloudflare/plugin.mcpe.json` read-only as `<MCPE_DATA_DIR>/plugins/org.mcpelevator/cloudflare.json`.
 3. Choose **Approve and enable**, then **Manage integration**. Use loopback or a separate management origin throughout setup.
-4. In **Connection**, enter the dedicated public hostname, account ID, DNS zone ID and trusted team hostname, for example `acme.cloudflareaccess.com`. Choose **Connect with Cloudflare** as described below, or enter a scoped API token and select **Save and reconcile**. Then choose **Discover resources**. Return to Connection, choose the tunnel ID and enter the origin URL reachable from its running connector. If mcpelevator and cloudflared run in different containers, use the gateway's container DNS name instead of loopback.
+4. In **Connection**, choose **Connect with Cloudflare** after entering your OAuth client ID, or enter a scoped API token and choose **Connect with credential**. For a legacy Global API key, enter the account email and key together as `email:key` in the same protected field. The gateway returns to the integration after OAuth. Choose your **Cloudflare account** by name to load its DNS zones, remotely managed tunnels, Access team domain and service tokens. Select the zone, tunnel and team domain. Choose an existing DNS hostname from the selected zone or enter a new public MCP hostname and the origin URL reachable from the tunnel connector. In separate containers the origin is usually the gateway's container DNS name.
 5. In **Identity policy**, enter permitted emails and each client's exact callback URI, one per line. The plugin disables unrestricted localhost and loopback redirects. For clients using ephemeral callback ports, verify that the client can use a fixed registered callback. Configure an existing identity provider and run the tunnel connector before publishing.
 6. In **Endpoints**, choose a mode for each server or group. Save and review **Synchronization**. Before adoption the plugin displays the resource ID and intended changes. Approve only after checking them. The worker applies one external operation per pass and reads back its result. Once status is **ready**, copy a recipe.
 
@@ -27,6 +27,12 @@ This plugin originated in the [original plugin implementation and qualification 
 
 The resulting JSON includes the Python worker and SDK adapter. Installing the JSON requires neither an SDK installation on the gateway nor a Cloudflare dependency in its environment.
 
+### Account discovery in 0.3.0
+
+Use a gateway with support for controller draft discovery and dependent fields. Connect credentials and choose resources before reserving a hostname. Selecting another account clears dependent selections in the form. **Save and reconcile** applies the exposure configuration. Existing adoptions remain pinned to the approved account, tunnel and zone.
+
+The **Identity policy** tab lists service tokens visible in the selected account. The revocation picker lists tokens issued by this installation. **Discover resources** refreshes the options. If a list is empty or read permission is unavailable, enter the ID or team domain manually. Enter the connector's local origin URL, permitted identity emails and client redirect URIs for your deployment.
+
 ## Connect a Cloudflare account with OAuth
 
 1. Open **Manage integration → Connection** on the management dashboard. Copy the displayed callback URL, for example `https://admin.example.com/settings/plugin-oauth`. The callback uses the management origin. The public MCP hostname serves only published MCP endpoints.
@@ -36,12 +42,17 @@ The resulting JSON includes the Python worker and SDK adapter. Installing the JS
 
 | OAuth scope | Use |
 | --- | --- |
+| `account-settings.read` | List accessible accounts by name |
+| `zone.read` | List DNS zones for the selected account |
+| `access-org.read` (optional) | Look up the trusted Access team domain |
 | `argotunnel.write` | Discover the tunnel and reconcile its configuration |
 | `access-app.write`, `access-policy.write` | Manage Access applications and their policies |
 | `dns.read` | Check the selected public hostname's DNS record |
 | `offline_access` | Keep reconciling after the administrator closes the browser |
 | `dns.write` (optional) | Create a missing record or repair a plugin-owned record |
 | `access-service-token.read` or `access-service-token.write` (optional) | Select existing service tokens or manage plugin-created service tokens |
+
+For a scoped API token, include Account Settings Read and Zone Read for the intended accounts and zones. Access: Organizations Read and Access: Service Tokens Read enable the corresponding pickers. A Global API key uses the owner's permissions. [Account API](https://developers.cloudflare.com/api/resources/accounts/methods/list/) · [Zone API](https://developers.cloudflare.com/api/resources/zones/methods/list/) · [Access organization API](https://developers.cloudflare.com/api/resources/zero_trust/subresources/organizations/methods/list/)
 
 The scope catalog available to your Cloudflare OAuth client is authoritative. Select optional permissions during client registration as well as in the plugin when using those features. If Cloudflare declines a scope or a resource operation, check the registration and the authorizing user's access to the selected account and zone. OAuth requires no Cloudflare API token or client secret during plugin setup.
 
@@ -103,7 +114,7 @@ To issue a token, enter a fresh name and approve issuance. Retrieve its client I
 
 ## Qualification
 
-`make test` exercises the provider planner against a simulated account. The clean-install test exercises both account connection methods, including a PKCE code exchange, rotating refresh token, encrypted persistence and replay rejection with an offline token endpoint. It builds the actual JSON with an installed SDK, mounts it on an empty database, approves it through the public admin API, and calls a real supervised stdio MCP server via bearer, user assertion and machine assertion. It exercises group paths, identity rejection, gateway restart state, disable and file removal. The optional browser qualification opens the production dashboard in Chromium and completes the management consent callback against a simulated provider. Provider API traffic and the signing key are fixtures. Browser authorization, real edge propagation and account-specific API behavior require a live Cloudflare test account.
+`make test` exercises the provider planner against a simulated account. The clean-install test exercises all three account connection methods, including a PKCE code exchange, rotating refresh token, encrypted persistence and replay rejection with an offline token endpoint. It builds the actual JSON with an installed SDK, mounts it on an empty database, approves it through the public admin API, and calls a real supervised stdio MCP server via bearer, user assertion and machine assertion. It exercises group paths, identity rejection, gateway restart state, disable and file removal. The optional browser qualification opens the production dashboard in Chromium and completes the management consent callback against a simulated provider. Provider API traffic and the signing key are fixtures. Browser authorization, real edge propagation and account-specific API behavior require a live Cloudflare test account.
 
 ```sh
 # Run from the publisher repo, with a compatible gateway source checkout available.

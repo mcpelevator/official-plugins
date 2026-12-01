@@ -30,13 +30,18 @@ PACKAGE = API + "/org.mcpelevator/cloudflare"
 CONTROL = PACKAGE + "/controller"
 
 
-def fixture_worker(tmp_path, monkeypatch, cloud):
+def fixture_worker(tmp_path, monkeypatch, cloud, *, legacy_key=False):
     class Handler(BaseHTTPRequestHandler):
         def request_api(self):
             try:
                 url = urlsplit(self.path)
                 params = {k: v[0] for k, v in parse_qs(url.query).items()}
-                assert self.headers.get("authorization") == "Bearer installer-fixture"
+                if legacy_key:
+                    assert self.headers.get("x-auth-email") == "operator@example.test"
+                    assert self.headers.get("x-auth-key") == "abc123fixture"
+                    assert "authorization" not in self.headers
+                else:
+                    assert self.headers.get("authorization") == "Bearer installer-fixture"
                 if "page" in params:
                     data = cloud.listing(url.path, **params)
                 else:
@@ -81,8 +86,8 @@ u.OpenerDirector.open = local
     return api
 
 
-@pytest.mark.parametrize("account_oauth", [False, True], ids=["api-token", "account-oauth"])
-def test_clean_install_same_bridge_and_removal(tmp_path, monkeypatch, account_oauth):
+@pytest.mark.parametrize("auth", ["api-token", "account-oauth", "global-key"])
+def test_clean_install_same_bridge_and_removal(tmp_path, monkeypatch, auth):
     monkeypatch.setattr("app.db._engine", None)
     monkeypatch.setattr(get_settings(), "data_dir", tmp_path)
     folder = tmp_path / "plugins" / "org.mcpelevator"
@@ -92,15 +97,17 @@ def test_clean_install_same_bridge_and_removal(tmp_path, monkeypatch, account_oa
     subprocess.run([publisher / "pack", "cloudflare"], cwd=publisher, check=True)
     bundle.write_bytes((publisher / "dist/cloudflare/plugin.mcpe.json").read_bytes())
     cloud = FakeCloud()
-    api = fixture_worker(tmp_path, monkeypatch, cloud)
+    api = fixture_worker(tmp_path, monkeypatch, cloud, legacy_key=auth == "global-key")
     try:
-        exercise(tmp_path, monkeypatch, bundle, cloud, account_oauth)
+        exercise(tmp_path, monkeypatch, bundle, cloud, auth)
     finally:
         api.shutdown()
         api.server_close()
 
 
-def exercise(tmp_path, monkeypatch, bundle, cloud, account_oauth):
+def exercise(tmp_path, monkeypatch, bundle, cloud, auth):
+    account_oauth = auth == "account-oauth"
+    credential = "operator@example.test:abc123fixture" if auth == "global-key" else "installer-fixture"
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     issuer = "https://" + CONFIG["team"]
 
@@ -156,9 +163,12 @@ def exercise(tmp_path, monkeypatch, bundle, cloud, account_oauth):
                 "singleHeader": "X-Machine-Credentials",
             },
             "targets": {server["id"]: "both", group: "both"},
-            "credentials": {} if account_oauth else {"apiToken": "installer-fixture"},
+            "credentials": {} if account_oauth else {"apiToken": credential},
         }
-        saved = client.put(CONTROL, json=settings).raise_for_status().json()
+        draft = {"hostname": None, "config": {}, "targets": {}, "credentials": settings["credentials"]}
+        saved = client.put(CONTROL, json=draft).raise_for_status().json()
+        assert saved["hostname"] is None
+        assert client.post(CONTROL + "/sync", json={}).status_code == 409
         assert "installer-fixture" not in json.dumps(saved)
         if account_oauth:
             from app.auth.oidc import pkce_challenge
@@ -205,6 +215,17 @@ def exercise(tmp_path, monkeypatch, bundle, cloud, account_oauth):
             assert client.post(CONTROL + "/oauth/finish", json={**finish, "state": "a"*43}).status_code == 409
             assert client.post(CONTROL + "/oauth/finish", json=finish).raise_for_status().json() == {"connected": True}
             assert client.post(CONTROL + "/oauth/finish", json=finish).status_code == 409
+        revision = client.get(CONTROL).raise_for_status().json()["revision"]
+        def options(config):
+            return command("discovery/options", {"revision": revision, "config": config})["choices"]
+        assert options({}) == {"account": {CONFIG["account"]: "Example account"}}
+        scoped = options({"account": CONFIG["account"]})
+        assert scoped["zone"][CONFIG["zone"]] == "example.test"
+        assert scoped["team"][CONFIG["team"]] == CONFIG["team"]
+        assert scoped["tunnel"][CONFIG["tunnel"]] == "Existing tunnel"
+        assert not cloud.writes and client.get(CONTROL).json()["config"] == {}
+        settings.update(revision=revision, credentials={})
+        saved = client.put(CONTROL, json=settings).raise_for_status().json()
         assert command("discover")["choices"]["tunnel"]
         if account_oauth:
             assert grants == ["authorization_code", "refresh_token"]

@@ -1,6 +1,6 @@
 namespace: org.mcpelevator
 name: cloudflare
-version: 0.2.0
+version: 0.3.0
 summary: Manage Cloudflare Tunnel and Access for selected MCP servers and groups.
 license: MIT
 support: https://github.com/mcpelevator/official-plugins/issues
@@ -21,6 +21,7 @@ manifest:
     point: exposure.controller@1
     title: Cloudflare Tunnel and Access
     interval: 60
+    hostnameOptionsFrom: zone
     modes:
       bearer: Native bearer
       oauth: Managed OAuth
@@ -33,36 +34,41 @@ manifest:
       authorize: https://dash.cloudflare.com/oauth2/auth
       token: https://dash.cloudflare.com/oauth2/token
       scopes:
+      - account-settings.read
+      - zone.read
       - argotunnel.write
       - access-app.write
       - access-policy.write
       - dns.read
       - offline_access
       optionalScopes:
+      - access-org.read
       - dns.write
       - access-service-token.read
       - access-service-token.write
     fields:
     - key: apiToken
       kind: secret
-      label: Cloudflare API token
-      hint: Alternative to account OAuth. Enter a scoped API token to switch this
-        connection to API-token authentication.
+      label: Cloudflare API credential
+      hint: Enter a scoped API token, or enter email:GlobalAPIKey for legacy key authentication.
     - key: account
       kind: text
-      label: Account ID
+      label: Cloudflare account
+      hint: Choose an accessible account or enter its account ID.
     - key: zone
       kind: text
-      label: DNS zone ID
+      label: DNS zone
+      dependsOn: account
     - key: team
       kind: text
       label: Trusted Access team domain
+      dependsOn: account
       hint: For example, your-team.cloudflareaccess.com.
     - key: tunnel
       kind: text
       label: Remotely managed tunnel
-      hint: Save the account and credential, then discover tunnels or enter a tunnel
-        UUID.
+      dependsOn: account
+      hint: Choose a tunnel by name or enter its UUID.
     - key: origin
       kind: text
       label: Origin reachable by cloudflared
@@ -80,19 +86,22 @@ manifest:
     - key: serviceToken
       stage: policy
       kind: text
-      label: Service token ID
+      label: Service token
+      dependsOn: account
       hint: Select a discovered token or enter its UUID. Leave blank to disable Service
         Auth.
     - key: newToken
       stage: policy
       kind: text
       label: Provision a service token
+      dependsOn: account
       hint: Choose a new token name instead of an existing ID. Change the name to
         issue a replacement. Save the one-time credentials.
     - key: revokeToken
       stage: policy
       kind: text
       label: Revoke a previously issued token ID
+      dependsOn: account
       hint: Deselect it first. Revocation requires a separate review.
     - key: singleHeader
       stage: policy

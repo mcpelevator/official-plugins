@@ -216,3 +216,59 @@ class Reconciliation(unittest.TestCase):
         result = self.step()
         self.assertEqual(result["status"], "blocked")
         self.assertEqual(policy["require"], [{"group": {"id": "admin-maintained"}}])
+
+
+class AccountDiscovery(unittest.TestCase):
+    def discover(self, cloud, config):
+        with patch.object(plugin, "Cloudflare", return_value=cloud):
+            return plugin.reconcile("discover", "", config, {}, {}, {}, "", {"apiToken": "fixture"})
+
+    def test_read_only_options_are_scoped_and_never_include_token_secrets(self):
+        cloud = FakeCloud()
+        cloud.collections[TOKEN]["id1"] = {"id": "id1", "name": "CI", "client_secret": "hidden"}
+        self.assertEqual(self.discover(cloud, {})["choices"], {"account": {CONFIG["account"]: "Example account"}})
+        result = self.discover(cloud, {"account": CONFIG["account"]})
+        self.assertEqual(result["choices"]["serviceToken"], {"id1": "CI"})
+        self.assertEqual(result["choices"]["zone"], {CONFIG["zone"]: "example.test"})
+        self.assertEqual(result["choices"]["team"], {CONFIG["team"]: CONFIG["team"]})
+        self.assertNotIn("hidden", json.dumps(result))
+        self.assertEqual((cloud.writes, result["state"]), ([], {}))
+
+    def test_denied_list_preserves_other_options_and_invalid_credentials_fail(self):
+        cloud = FakeCloud()
+        original = cloud.listing
+
+        def limited(path, **params):
+            if path == "/zones":
+                raise plugin.Stop("blocked", "denied", http_status=403)
+            return original(path, **params)
+
+        with patch.object(cloud, "listing", side_effect=limited):
+            result = self.discover(cloud, CONFIG)
+            self.assertEqual(result["choices"]["zone"], {})
+            self.assertIn(CONFIG["tunnel"], result["choices"]["tunnel"])
+            self.assertIn("DNS zones", result["message"])
+        with patch.object(cloud, "listing", side_effect=plugin.Stop("blocked", "Check credential", http_status=401)):
+            self.assertEqual(self.discover(cloud, {})["status"], "blocked")
+
+    def test_an_account_outside_the_returned_list_has_no_dependent_options(self):
+        result = self.discover(FakeCloud(), {"account": "c" * 32})
+        self.assertEqual(set(result["choices"]), {"account"})
+
+    def test_hostname_candidates_only_include_selected_zone_web_records(self):
+        cloud = FakeCloud()
+        cloud.collections[DNS] = {str(i): {"name": name, "type": typ}
+                                  for i, (name, typ) in enumerate([
+                                      (HOST, "CNAME"), ("example.test", "A"), ("outside.test", "A"),
+                                      ("*.example.test", "A"), ("private.example.test", "TXT")])}
+        choices = self.discover(cloud, CONFIG)["choices"]
+        self.assertEqual(set(choices["publicHostname"]), {HOST, "example.test"})
+        self.assertFalse(cloud.writes)
+
+    def test_management_auth_headers(self):
+        for credential in ("scoped-token", "oauth-grant"):
+            self.assertEqual(plugin.Cloudflare(credential).headers, {"Authorization": "Bearer " + credential})
+        self.assertEqual(plugin.Cloudflare("admin@example.test:abc123").headers,
+                         {"X-Auth-Email": "admin@example.test", "X-Auth-Key": "abc123"})
+        with self.assertRaises(plugin.Stop):
+            plugin.Cloudflare("bad:credential")
