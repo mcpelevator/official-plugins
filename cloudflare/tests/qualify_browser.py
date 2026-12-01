@@ -18,6 +18,8 @@ from app.config import get_settings
 from app.main import create_app
 from app.plugins import controller_oauth
 from playwright.sync_api import sync_playwright
+from fake_cloud import ACCOUNT, ZONE, FakeCloud
+from qualify_install import fixture_worker
 
 PLUGIN = Path(__file__).resolve().parents[1]
 
@@ -40,13 +42,15 @@ def test_dashboard_account_consent(tmp_path, monkeypatch):
         fields = parse_qs(req.content.decode())
         assert fields["code"] == ["browser-code"] and fields["client_id"] == ["browser-client"]
         assert "code_verifier" in fields
-        return httpx.Response(200, json={"token_type": "Bearer", "access_token": "test-access",
+        return httpx.Response(200, json={"token_type": "Bearer", "access_token": "installer-fixture",
                                         "refresh_token": "test-refresh", "expires_in": 3600})
 
     mock = httpx.MockTransport(exchange)
     monkeypatch.setattr(controller_oauth, "httpx", SimpleNamespace(
         AsyncClient=lambda **kwargs: httpx.AsyncClient(transport=mock, **kwargs)))
     server = uvicorn.Server(uvicorn.Config(create_app(), log_level="warning", access_log=False))
+    cloud = FakeCloud()
+    provider = fixture_worker(tmp_path, monkeypatch, cloud)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -76,16 +80,22 @@ def test_dashboard_account_consent(tmp_path, monkeypatch):
                         route.fulfill(content_type="text/html", body=f'<a href="{callback}">Approve test account</a>')
 
                     page.route(profile["authorize"] + "**", consent)
-                    page.goto(origin + "/settings?tab=runtime")
+                    page.goto(origin + "/settings?tab=plugins")
                     page.get_by_role("button", name="Manage integration").click()
-                    page.get_by_label("Public hostname").fill("published.example.test")
                     page.get_by_label("OAuth client ID").fill("browser-client")
                     page.get_by_role("button", name="Connect with Cloudflare").click()
                     page.get_by_text("Approve test account").click()
-                    page.get_by_text("Account connected. The integration will synchronize automatically.").wait_for()
-                    assert "#" not in page.url and "?" not in page.url
+                    page.get_by_text("Account connected with OAuth").wait_for()
+                    page.get_by_role("combobox", name="Cloudflare account").select_option(ACCOUNT)
+                    page.get_by_role("combobox", name="DNS zone").select_option(ZONE)
+                    page.get_by_role("combobox", name="Remotely managed tunnel").wait_for()
+                    assert not cloud.writes
+                    assert not urlsplit(page.url).fragment
+                    assert parse_qs(urlsplit(page.url).query)["integration"] == ["org.mcpelevator/cloudflare"]
                     assert client.get(control + "/controller").json()["oauthConnected"]
                     browser.close()
         finally:
             server.should_exit = True
             thread.join(timeout=10)
+            provider.shutdown()
+            provider.server_close()

@@ -18,7 +18,8 @@ TEAM = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com"
 
 
 class Stop(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, *, http_status=None):
+        self.http_status = http_status
         self.status = status
         self.message = message
 
@@ -44,7 +45,13 @@ class NoRedirect(HTTPRedirectHandler):
 class Cloudflare:
     def __init__(self, token):
         check(token, "Connect a Cloudflare account with OAuth or enter a scoped API token first.")
-        self.token = token
+        if ":" in token:
+            email, key = token.split(":", 1)
+            check(re.fullmatch(r"[^@:\s]+@[^@:\s]+", email) and re.fullmatch(r"[A-Za-z0-9]+", key),
+                  "Enter a scoped API token or the account email and Global API key as email:key.")
+            self.headers = {"X-Auth-Email": email, "X-Auth-Key": key}
+        else:
+            self.headers = {"Authorization": "Bearer " + token}
         self.transport = build_opener(NoRedirect())
 
     def page(self, method, path, body=None):
@@ -52,7 +59,7 @@ class Cloudflare:
             API + path,
             method=method,
             headers={
-                "Authorization": "Bearer " + self.token,
+                **self.headers,
                 "Content-Type": "application/json",
             },
             data=None if body is None else json.dumps(body).encode(),
@@ -72,6 +79,7 @@ class Cloudflare:
             raise Stop(
                 status,
                 f"Cloudflare returned HTTP {exc.code} for {method}. Check permissions and resource configuration.",
+                http_status=exc.code,
             ) from None
         except (URLError, OSError, ValueError):
             raise Stop(
@@ -166,7 +174,7 @@ class Manager:
         self.state = copy.deepcopy(state)
         self.ownership = self.state.setdefault("resources", {})
         self.approval = approval
-        self.account = "/accounts/" + checked_id(config.get("account"))
+        self.account = None
         self.choices = {}
 
     def result(self, status, message, **fields):
@@ -208,24 +216,63 @@ class Manager:
             self.ownership[key].update(url=body["domain"], links=body["policies"])
         return self.result("progress", description)
 
-    def inventory(self):
+    def tunnels(self):
         tunnels = self.api.listing(self.account + "/cfd_tunnel", is_deleted="false")
-        self.choices["tunnel"] = {
-            t["id"]: t["name"]
-            for t in tunnels
-            if t.get("remote_config") or t.get("config_src") == "cloudflare"
-        }
-        if self.action == "discover":
-            # Service-token read is an optional permission.
+        return {t["id"]: t["name"] for t in tunnels
+                if t.get("remote_config") or t.get("config_src") == "cloudflare"}
+
+    def discover(self):
+        missing = []
+        def options(key, label, fetch):
+            self.choices[key] = {}
             try:
-                tokens = self.api.listing(self.account + "/access/service_tokens")
-                self.choices["serviceToken"] = {t["id"]: t["name"] for t in tokens}
+                self.choices[key] = fetch()
             except Stop as exc:
-                if exc.status == "retry":
+                if exc.http_status != 403:
                     raise
-            return self.result(
-                "discovered", "Choose a tunnel and, optionally, a service token."
-            )
+                missing.append(label)
+
+        options("account", "accounts", lambda: {
+            a["id"]: a["name"] for a in self.api.listing("/accounts")})
+        account = self.config.get("account")
+        if account and "accounts" not in missing and account not in self.choices["account"]:
+            return self.result("discovered", "Choose an account accessible to this credential.")
+        if account:
+            self.account = "/accounts/" + checked_id(account)
+            options("zone", "DNS zones", lambda: {
+                z["id"]: z["name"] for z in self.api.listing("/zones", **{"account.id": account})
+                if (z.get("account") or {}).get("id") == account})
+            zone = self.config.get("zone")
+            if zone and zone in self.choices["zone"]:
+                domain = self.choices["zone"][zone].lower()
+                def hostnames():
+                    records = self.api.listing("/zones/" + checked_id(zone) + "/dns_records")
+                    return {r["name"]: r["name"] for r in records
+                            if r.get("type") in {"A", "AAAA", "CNAME"} and isinstance(r.get("name"), str)
+                            and (r["name"] == domain or r["name"].endswith("." + domain))
+                            and re.fullmatch(r"[a-z0-9.-]+", r["name"]) and len(r["name"]) <= 240}
+                options("publicHostname", "DNS hostnames", hostnames)
+            options("tunnel", "tunnels", self.tunnels)
+            def team():
+                org = self.api.call("GET", self.account + "/access/organizations")
+                domain = (org or {}).get("auth_domain", "")
+                return {domain: domain} if isinstance(domain, str) and TEAM.fullmatch(domain) else {}
+            try:
+                options("team", "Access team domain", team)
+            except Stop as exc:
+                if exc.http_status != 404:
+                    raise
+            options("serviceToken", "service tokens", lambda: {
+                t["id"]: t["name"] for t in self.api.listing(self.account + "/access/service_tokens")})
+            if self.state.get("binding", {}).get("account") == self.account:
+                issued = {v["id"] for k, v in self.ownership.items() if k.startswith("token:") and v.get("created")}
+                self.choices["revokeToken"] = {k: v for k, v in self.choices["serviceToken"].items() if k in issued}
+        message = ("Choose resources for the selected account." if account else
+                   "Choose an account to load its resources." if self.choices["account"] else
+                   "No accounts listed. Check credential access or enter an account ID.")
+        if missing:
+            message += " Missing read permission for " + ", ".join(missing) + ". Manual entry is available."
+        return self.result("discovered", message)
 
     def token(self):
         config = self.config
@@ -663,9 +710,10 @@ class Manager:
         return self.result("progress", "Retired the plugin-created Access application.")
 
     def reconcile(self):
-        discovery = self.inventory()
-        if discovery:
-            return discovery
+        if self.action == "discover":
+            return self.discover()
+        self.account = "/accounts/" + checked_id(self.config.get("account"))
+        self.choices["tunnel"] = self.tunnels()
         step = self.tunnel()
         if step:
             return step
