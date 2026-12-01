@@ -154,6 +154,26 @@ class Reconciliation(unittest.TestCase):
         self.converge()
         self.assertIn(replacement["id"], self.cloud.collections[APP])
 
+    def test_application_preview_identifies_changed_oauth_fields_and_redacts_redirects(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        app, = self.cloud.collections[APP].values()
+        oauth = app["oauth_configuration"]
+        oauth["enabled"] = False
+        oauth["dynamic_client_registration"]["allowed_uris"] = [
+            "https://client.example.test/callback?state=private-fixture-value",
+        ]
+        app["read_service_tokens_from_header"] = "X-Previous"
+        review = self.step("preview")
+        changes = "\n".join(review["preview"])
+        self.assertIn(app["id"], changes)
+        self.assertIn("Managed OAuth enabled: off → on", changes)
+        self.assertIn("Allowed redirect URIs: 1 removed, 1 added", changes)
+        self.assertIn("Service credential header: configured → unset", changes)
+        self.assertNotIn("Policy links:", changes)
+        self.assertNotIn("private-fixture-value", json.dumps(review))
+        self.assertNotIn(CONFIG["redirects"], changes)
+
     def test_conflicting_native_app_and_dns_block_without_replacing(self):
         self.cloud.call(
             "POST",
@@ -207,6 +227,20 @@ class Reconciliation(unittest.TestCase):
         self.converge()
         self.assertFalse(self.cloud.collections[TOKEN])
 
+    def test_service_token_adoption_tracks_the_reviewed_client_identity(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        token = self.cloud.call("POST", TOKEN, {"name": "automation"})
+        self.config["serviceToken"] = token["id"]
+        review = self.step()
+        self.assertEqual(review["status"], "review")
+        self.cloud.collections[TOKEN][token["id"]]["client_id"] = "replacement.access"
+        changed = self.step(approval=review["review"])
+        self.assertEqual(changed["status"], "review")
+        self.assertNotEqual(changed["review"], review["review"])
+        self.assertIn(token["id"], changed["message"])
+        self.assertNotIn("replacement.access", json.dumps(changed))
+
     def test_retry_after_remote_create_before_checkpoint_needs_adoption(self):
         self.targets = {"id1": "oauth"}
         original = self.cloud.call
@@ -233,6 +267,46 @@ class Reconciliation(unittest.TestCase):
         self.assertIn("Adopt application", resumed["message"])
         self.converge()
         self.assertEqual(len(self.cloud.collections[APP]), 1)
+
+    def test_tunnel_review_shows_managed_ingress_fields_and_hides_previous_origin_details(self):
+        self.cloud.config["config"]["ingress"].insert(0, {
+            "hostname": HOST, "service": "http://old.example.test/private-origin-value",
+            "originRequest": {"httpHostHeader": "old.internal"},
+        })
+        result = self.step()
+        changes = "\n".join(result["preview"])
+        self.assertIn(CONFIG["tunnel"] + " · Origin service:", changes)
+        self.assertIn(CONFIG["tunnel"] + " · Origin Host header:", changes)
+        self.assertNotIn("private-origin-value", json.dumps(result))
+        self.assertNotIn("old.internal", changes)
+
+    def test_full_endpoint_preview_fits_the_controller_contract_with_field_changes(self):
+        self.registry = {str(i): {"path": f"/s/server-{i}/mcp"} for i in range(256)}
+        self.targets = {target: "both" for target in self.registry}
+        result = self.step("preview")
+        self.assertLessEqual(len(result["preview"]), 512)
+        self.assertTrue(any("Origin service" in line for line in result["preview"]))
+        self.assertIn("more public endpoints", result["preview"][-1])
+
+    def test_owned_dns_repair_preview_shows_changed_fields(self):
+        self.converge()
+        record, = self.cloud.collections[DNS].values()
+        record.update(content="private-cname.example.test", proxied=False)
+        result = self.step("preview")
+        changes = "\n".join(result["preview"])
+        self.assertIn(record["id"] + " · CNAME target:", changes)
+        self.assertIn(record["id"] + " · Proxied: off → on", changes)
+        self.assertNotIn("private-cname.example.test", changes)
+
+    def test_policy_preview_reports_changed_selectors_without_disclosing_identities(self):
+        self.converge()
+        policy, = self.cloud.collections[POLICY].values()
+        self.config["emails"] = "new-identity@example.test"
+        preview = self.step("preview")
+        changes = "\n".join(preview["preview"])
+        self.assertIn("Policy " + policy["id"] + " · Include selectors: 1 removed, 1 added", changes)
+        self.assertNotIn("new-identity@example.test", changes)
+        self.assertNotIn(CONFIG["emails"], changes)
 
     def test_shared_policy_is_preserved(self):
         self.converge()

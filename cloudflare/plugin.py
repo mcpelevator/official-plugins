@@ -176,6 +176,7 @@ class Manager:
         self.approval = approval
         self.account = None
         self.choices = {}
+        self.changes = []
 
     def result(self, status, message, **fields):
         return dict(
@@ -185,6 +186,27 @@ class Manager:
             choices=self.choices,
             **fields,
         )
+
+    def field_change(self, resource, field, before, after, *, redacted=False):
+        if before == after:
+            return
+        if isinstance(before, list) and isinstance(after, list):
+            old = {digest(item) for item in before}
+            new = {digest(item) for item in after}
+            summary = f"{len(old - new)} removed, {len(new - old)} added"
+            if old == new:
+                summary = "order changed"
+        elif redacted:
+            if before and after:
+                summary = "replace configured value (redacted)"
+            else:
+                summary = "configured → unset" if before else "unset → configured"
+        elif isinstance(after, bool):
+            summary = ("on" if before else "off") + " → " + ("on" if after else "off")
+        else:
+            summary = f"{before} → {after}"
+        line = f"{resource} · {field}: {summary}"
+        self.changes.append(line if len(line) <= 600 else f"{resource} · {field}: value changed")
 
     def review(self, key, description, snapshot):
         fingerprint = digest([self.account, self.host, key, description, snapshot])
@@ -311,7 +333,7 @@ class Manager:
                 review = self.review(
                     key,
                     f"Authorize existing service token {token['id']} for selected OAuth endpoints.",
-                    token["id"],
+                    [token["id"], token["name"], token["client_id"], token.get("expires_at")],
                 )
                 if review:
                     return None, review
@@ -355,6 +377,13 @@ class Manager:
         policy = matches[0]
         ident = checked_id(policy["id"])
         current = self.api.call("GET", api + "/" + ident)
+        resource = "Policy " + ident
+        self.field_change(resource, "Name", current.get("name"), name, redacted=True)
+        before = current.get("decision")
+        if before not in ("allow", "deny", "bypass", "non_identity"):
+            before = "other"
+        self.field_change(resource, "Decision", before, decision)
+        self.field_change(resource, "Include selectors", current.get("include") or [], include)
         if own.get("id") != ident:
             review = self.review(
                 key,
@@ -446,6 +475,11 @@ class Manager:
                 "httpHostHeader": self.host,
             },
         }
+        resource = "Tunnel " + tunnel
+        self.field_change(resource, "Hostname", before.get("hostname", "unset"), self.host)
+        self.field_change(resource, "Origin service", before.get("service"), desired["service"], redacted=True)
+        self.field_change(resource, "Origin Host header", before.get("originRequest", {}).get("httpHostHeader"),
+                          self.host, redacted=True)
         binding = {
             "account": self.account,
             "tunnel": tunnel,
@@ -501,6 +535,9 @@ class Manager:
                     "DNS conflicts with this tunnel. Existing records are preserved.",
                 )
                 record = records[0]
+                resource = "DNS record " + checked_id(record["id"])
+                self.field_change(resource, "CNAME target", record["content"].rstrip("."), cname, redacted=True)
+                self.field_change(resource, "Proxied", record.get("proxied", False), True)
                 return self.change(
                     key,
                     "PATCH",
@@ -593,6 +630,17 @@ class Manager:
             or existing_policy_ids != policy_ids
             or (current.get("read_service_tokens_from_header") or "") != header
         )
+        resource = "Access application " + ident
+        self.field_change(resource, "Destination", domain, url)
+        self.field_change(resource, "Managed OAuth enabled", prior.get("enabled", False), True)
+        dcr = prior.get("dynamic_client_registration") or {}
+        self.field_change(resource, "Dynamic client registration", dcr.get("enabled", False), True)
+        self.field_change(resource, "Allowed redirect URIs", dcr.get("allowed_uris") or [], redirects)
+        self.field_change(resource, "Allow any loopback redirect", dcr.get("allow_any_on_loopback", False), False)
+        self.field_change(resource, "Allow any localhost redirect", dcr.get("allow_any_on_localhost", False), False)
+        self.field_change(resource, "Service credential header", current.get("read_service_tokens_from_header") or "",
+                          header, redacted=True)
+        self.field_change(resource, "Policy links", existing_policy_ids, policy_ids)
         # Removing an administrator-added policy link requires another explicit review.
         unknown = (
             set(existing_policy_ids) - set(saved.get("links", [])) - set(policy_ids)
@@ -673,7 +721,7 @@ class Manager:
         review = self.review(
             "revoke",
             f"Permanently revoke plugin-issued service token {ident}.",
-            [ident, existing["name"]],
+            [ident, existing["name"], existing.get("client_id"), existing.get("expires_at")],
         )
         if review:
             return review
@@ -873,13 +921,15 @@ def reconcile(
         )
         result = manager.reconcile()
         if action == "preview" or result["status"] == "review":
-            planned = []
+            planned = manager.changes.copy()
             for target, mode in sorted(targets.items()):
                 path = registry[target]["path"]
                 if mode in ("bearer", "both"):
                     planned.append(f"Native bearer · https://{hostname}{path}")
                 if mode in ("oauth", "both"):
                     planned.append(f"Managed OAuth · https://{hostname}/access{path}")
+            if len(planned) > 512:
+                planned[511:] = [f"{len(planned) - 511} more public endpoints."]
             result["preview"] = planned
         if action in ("preview", "discover"):
             result["state"] = state
