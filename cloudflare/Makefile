@@ -3,4 +3,4 @@ build:
 	cd .. && ./pack cloudflare
 
 test:
-	cd .. && uv run --locked python -m unittest discover -s cloudflare/tests -v
+	cd .. && python3 -m unittest discover -s cloudflare/tests -v

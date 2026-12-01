@@ -1,3 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec uv run --locked mcpe-plugin pack "$@"
+action=pack
+case ${1:-} in
+  --list) action=list; shift ;;
+  --directory) action=directory; shift ;;
+esac
+exec uvx --from 'mcpelevator-recipe[publisher] @ git+https://github.com/mcpelevator/mcpelevator.git#subdirectory=backend/sdk' mcpe-plugin "$action" "$@"

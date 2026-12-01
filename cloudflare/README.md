@@ -4,8 +4,8 @@ This standalone plugin publishes selected MCP endpoints through one existing rem
 
 ## Install
 
-1. Use a gateway with the exposure-controller contract and package-scoped GitHub releases. Support is tracked in [mcpelevator #475](https://github.com/mcpelevator/mcpelevator/pull/475). Open **Settings → Plugins → Install from GitHub**, enter `mcpelevator/official-plugins`, choose **Find plugins**, and select the [Cloudflare release](https://github.com/mcpelevator/official-plugins/releases/tag/cloudflare-v0.2.0).
-2. Stage the asset, compare its SHA-256 and six requested grants, and review that the worker runs with the gateway OS identity. For offline use, download the immutable asset and mount it read-only as `<MCPE_DATA_DIR>/plugins/org.mcpelevator/cloudflare.json`.
+1. Open **Settings → Plugins → Install from GitHub**, enter `mcpelevator/official-plugins`, choose **Find plugins**, and select **org.mcpelevator/cloudflare**. [Install manifest](plugin.yml)
+2. Stage the plugin, compare its digest and six requested grants, and review that its worker runs with the gateway OS identity. For offline use, run `./pack cloudflare` from the repository root and mount `dist/cloudflare/plugin.mcpe.json` read-only as `<MCPE_DATA_DIR>/plugins/org.mcpelevator/cloudflare.json`.
 3. Choose **Approve and enable**, then **Manage integration**. Use loopback or a separate management origin throughout setup.
 4. In **Connection**, enter the dedicated public hostname, account ID, DNS zone ID and trusted team hostname, for example `acme.cloudflareaccess.com`. Choose **Connect with Cloudflare** as described below, or enter a scoped API token and select **Save and reconcile**. Then choose **Discover resources**. Return to Connection, choose the tunnel ID and enter the origin URL reachable from its running connector. If mcpelevator and cloudflared run in different containers, use the gateway's container DNS name instead of loopback.
 5. In **Identity policy**, enter permitted emails and each client's exact callback URI, one per line. The plugin disables unrestricted localhost and loopback redirects. For clients using ephemeral callback ports, verify that the client can use a fixed registered callback. Configure an existing identity provider and run the tunnel connector before publishing.
@@ -13,17 +13,17 @@ This standalone plugin publishes selected MCP endpoints through one existing rem
 
 Saving reserves the hostname immediately and closes all undeclared routes on it, including the dashboard, REST mirrors, and control API. Use a public hostname dedicated to these MCP routes. Existing wildcard Access apps that cover a native bearer path must be narrowed by their administrator. The plugin keeps the origin closed during that conflict.
 
-### Build the distribution
+### Export for an offline gateway
 
-From the root of this publisher repository, the build reads `cloudflare/plugin.yml` and embeds the worker through the locked author SDK.
+From the root of this publisher repository, the optional SDK export reads `cloudflare/plugin.yml` and embeds the worker it names.
 
 ```sh
 ./pack cloudflare
-uv run --locked python -m unittest discover -s cloudflare/tests -v
+python3 -m unittest discover -s cloudflare/tests -v
 shasum -a 256 dist/cloudflare/plugin.mcpe.json
 ```
 
-This release imports the [original plugin implementation and qualification suite](https://github.com/mcpelevator/mcpelevator/tree/1beb4ee0e7521f28155c219adf3a4955e694e0a5/integrations/cloudflare). Its source, metadata, issues and future releases live here.
+This plugin originated in the [original plugin implementation and qualification suite](https://github.com/mcpelevator/mcpelevator/tree/1beb4ee0e7521f28155c219adf3a4955e694e0a5/integrations/cloudflare). Its YAML, worker, issues and updates live in this repository.
 
 The resulting JSON includes the Python worker and SDK adapter. Installing the JSON requires neither an SDK installation on the gateway nor a Cloudflare dependency in its environment.
 
