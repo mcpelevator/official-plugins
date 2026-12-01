@@ -13,6 +13,7 @@ class Reconciliation(unittest.TestCase):
     def setUp(self):
         self.cloud = FakeCloud()
         self.state = {}
+        self.continuation = ""
         self.config = dict(CONFIG)
         self.registry = {
             "id1": {"path": "/s/example/mcp"},
@@ -31,7 +32,10 @@ class Reconciliation(unittest.TestCase):
                 self.state,
                 approval,
                 {"apiToken": "fixture-api-token"},
+                continuation=self.continuation if action == "sync" else "",
             )
+        if action == "sync":
+            self.continuation = outcome.get("continuation", "")
         self.state = json.loads(json.dumps(outcome["state"]))
         return outcome
 
@@ -85,6 +89,37 @@ class Reconciliation(unittest.TestCase):
         self.targets = {}
         self.assertEqual(self.converge()["endpoints"], [])
 
+    def test_removing_owned_application_requires_current_delete_approval(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        app, = self.cloud.collections[APP].values()
+        self.targets.clear()
+        review = self.step()
+        self.assertEqual(review["status"], "review")
+        self.assertIn(app["id"], review["message"])
+        self.assertIn("delete", review["message"].lower())
+        self.assertIn(app["id"], self.cloud.collections[APP])
+        self.assertFalse(review.get("endpoints"))
+        app["session_duration"] = "2h"
+        changed = self.step(approval=review["review"])
+        self.assertEqual(changed["status"], "review")
+        self.assertNotEqual(changed["review"], review["review"])
+        self.assertIn(app["id"], self.cloud.collections[APP])
+        self.step(approval=changed["review"])
+        self.assertNotIn(app["id"], self.cloud.collections[APP])
+
+    def test_legacy_checkpoint_without_id_bound_creation_evidence_retains_the_app(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        app, = self.cloud.collections[APP].values()
+        # 0.3.0 kept this flag when a replacement ID was adopted at the same URL.
+        self.state["resources"]["app:id1"] = {
+            "id": app["id"], "created": True, "url": app["domain"], "links": app["policies"],
+        }
+        self.targets.clear()
+        self.converge()
+        self.assertIn(app["id"], self.cloud.collections[APP])
+
     def test_existing_app_requires_fresh_approval_and_survives_removal(self):
         url = HOST + "/access/s/example/mcp"
         existing = self.cloud.call(
@@ -118,6 +153,43 @@ class Reconciliation(unittest.TestCase):
         self.converge()
         self.assertIn(existing["id"], self.cloud.collections[APP])
 
+    def test_adopted_replacement_of_created_application_survives_removal(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        created, = self.cloud.collections[APP].values()
+        self.cloud.call("DELETE", APP + "/" + created["id"])
+        replacement = self.cloud.call("POST", APP, {
+            "name": "Administrator replacement", "type": "self_hosted",
+            "domain": created["domain"], "policies": [],
+        })
+        review = self.step()
+        self.assertIn(replacement["id"], review["message"])
+        self.assertEqual(review["status"], "review")
+        self.converge()
+        self.targets.clear()
+        self.converge()
+        self.assertIn(replacement["id"], self.cloud.collections[APP])
+
+    def test_application_preview_identifies_changed_oauth_fields_and_redacts_redirects(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        app, = self.cloud.collections[APP].values()
+        oauth = app["oauth_configuration"]
+        oauth["enabled"] = False
+        oauth["dynamic_client_registration"]["allowed_uris"] = [
+            "https://client.example.test/callback?state=private-fixture-value",
+        ]
+        app["read_service_tokens_from_header"] = "X-Previous"
+        review = self.step("preview")
+        changes = "\n".join(review["preview"])
+        self.assertIn(app["id"], changes)
+        self.assertIn("Managed OAuth enabled: off → on", changes)
+        self.assertIn("Allowed redirect URIs: 1 removed, 1 added", changes)
+        self.assertIn("Service credential header: configured → unset", changes)
+        self.assertNotIn("Policy links:", changes)
+        self.assertNotIn("private-fixture-value", json.dumps(review))
+        self.assertNotIn(CONFIG["redirects"], changes)
+
     def test_conflicting_native_app_and_dns_block_without_replacing(self):
         self.cloud.call(
             "POST",
@@ -138,7 +210,7 @@ class Reconciliation(unittest.TestCase):
             APP,
             {"name": "global", "domain": HOST, "type": "self_hosted", "policies": []},
         )
-        for _ in range(6):
+        for _ in range(12):
             result = self.step()
             if result["status"] == "blocked":
                 break
@@ -171,6 +243,45 @@ class Reconciliation(unittest.TestCase):
         self.converge()
         self.assertFalse(self.cloud.collections[TOKEN])
 
+    def test_interrupted_service_token_issuance_never_reissues_a_one_time_secret(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        self.config["newToken"] = "rotation"
+        consent = self.step()
+        self.assertEqual(consent["status"], "review")
+        prepared = self.step(approval=consent["review"])
+        self.assertFalse(self.cloud.collections[TOKEN], "Approval must checkpoint before issuing a token")
+        self.assertTrue(prepared["continuation"])
+        checkpoint = self.state
+        issued = self.step()
+        self.assertEqual(len(issued["outputs"]), 1)
+        self.state = checkpoint
+        original = self.cloud.listing
+        with patch.object(self.cloud, "listing", side_effect=lambda path, **q: [] if path == TOKEN else original(path, **q)):
+            uncertain = self.step(approval=consent["review"])
+            self.assertEqual(uncertain["status"], "review")
+            self.assertIn("previous create", uncertain["message"].lower())
+        recovered = self.step()
+        self.assertEqual(recovered["status"], "review")
+        self.assertIn("one-time secret", recovered["message"].lower())
+        self.assertFalse(recovered.get("outputs"))
+        self.converge()
+        self.assertEqual(len(self.cloud.collections[TOKEN]), 1)
+
+    def test_service_token_adoption_tracks_the_reviewed_client_identity(self):
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        token = self.cloud.call("POST", TOKEN, {"name": "automation"})
+        self.config["serviceToken"] = token["id"]
+        review = self.step()
+        self.assertEqual(review["status"], "review")
+        self.cloud.collections[TOKEN][token["id"]]["client_id"] = "replacement.access"
+        changed = self.step(approval=review["review"])
+        self.assertEqual(changed["status"], "review")
+        self.assertNotEqual(changed["review"], review["review"])
+        self.assertIn(token["id"], changed["message"])
+        self.assertNotIn("replacement.access", json.dumps(changed))
+
     def test_retry_after_remote_create_before_checkpoint_needs_adoption(self):
         self.targets = {"id1": "oauth"}
         original = self.cloud.call
@@ -195,6 +306,71 @@ class Reconciliation(unittest.TestCase):
         resumed = self.step()
         self.assertEqual(resumed["status"], "review")
         self.assertIn("Adopt application", resumed["message"])
+        self.converge()
+        self.assertEqual(len(self.cloud.collections[APP]), 1)
+
+    def test_tunnel_review_shows_managed_ingress_fields_and_hides_previous_origin_details(self):
+        self.cloud.config["config"]["ingress"].insert(0, {
+            "hostname": HOST, "service": "http://old.example.test/private-origin-value",
+            "originRequest": {"httpHostHeader": "old.internal"},
+        })
+        result = self.step()
+        changes = "\n".join(result["preview"])
+        self.assertIn(CONFIG["tunnel"] + " · Origin service:", changes)
+        self.assertIn(CONFIG["tunnel"] + " · Origin Host header:", changes)
+        self.assertNotIn("private-origin-value", json.dumps(result))
+        self.assertNotIn("old.internal", changes)
+
+    def test_full_endpoint_preview_fits_the_controller_contract_with_field_changes(self):
+        self.registry = {str(i): {"path": f"/s/server-{i}/mcp"} for i in range(256)}
+        self.targets = {target: "both" for target in self.registry}
+        result = self.step("preview")
+        self.assertLessEqual(len(result["preview"]), 512)
+        self.assertTrue(any("Origin service" in line for line in result["preview"]))
+        self.assertIn("more public endpoints", result["preview"][-1])
+
+    def test_owned_dns_repair_preview_shows_changed_fields(self):
+        self.converge()
+        record, = self.cloud.collections[DNS].values()
+        record.update(content="private-cname.example.test", proxied=False)
+        result = self.step("preview")
+        changes = "\n".join(result["preview"])
+        self.assertIn(record["id"] + " · CNAME target:", changes)
+        self.assertIn(record["id"] + " · Proxied: off → on", changes)
+        self.assertNotIn("private-cname.example.test", changes)
+
+    def test_policy_preview_reports_changed_selectors_without_disclosing_identities(self):
+        self.converge()
+        policy, = self.cloud.collections[POLICY].values()
+        self.config["emails"] = "new-identity@example.test"
+        preview = self.step("preview")
+        changes = "\n".join(preview["preview"])
+        self.assertIn("Policy " + policy["id"] + " · Include selectors: 1 removed, 1 added", changes)
+        self.assertNotIn("new-identity@example.test", changes)
+        self.assertNotIn(CONFIG["emails"], changes)
+
+    def test_prepared_create_is_not_replayed_while_inventory_lags(self):
+        self.targets = {"id1": "oauth"}
+        for _ in range(25):
+            step = self.step()
+            if step["status"] == "review":
+                step = self.step(approval=step["review"])
+            if step.get("continuation") and "application" in step["message"].lower():
+                break
+            self.assertNotEqual(step["status"], "ready", "Application created without a durable intent")
+        self.assertTrue(step["continuation"])
+        self.assertFalse(self.cloud.collections[APP])
+        # The external create succeeded, but its worker response was lost.
+        checkpoint = self.state
+        self.step()
+        self.state = checkpoint
+        original = self.cloud.listing
+        with patch.object(self.cloud, "listing", side_effect=lambda path, **q: [] if path == APP else original(path, **q)):
+            uncertain = self.step()
+            self.assertEqual(uncertain["status"], "review")
+            self.assertIn("previous create", uncertain["message"].lower())
+            self.assertEqual(len(self.cloud.collections[APP]), 1)
+        self.assertIn("Adopt application", self.step()["message"])
         self.converge()
         self.assertEqual(len(self.cloud.collections[APP]), 1)
 

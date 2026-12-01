@@ -5,6 +5,7 @@ import fnmatch
 import hashlib
 import json
 import re
+import secrets
 from datetime import UTC, datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -167,15 +168,18 @@ class Manager:
     """Each invocation checkpoints at most one external mutation, then reads back next pass."""
 
     def __init__(
-        self, api, action, hostname, config, targets, registry, state, approval
+        self, api, action, hostname, config, targets, registry, state, approval, continuation
     ):
         self.api, self.action, self.host, self.config = api, action, hostname, config
         self.targets, self.registry = targets, registry
         self.state = copy.deepcopy(state)
         self.ownership = self.state.setdefault("resources", {})
         self.approval = approval
+        self.continuation = continuation
+        self.creates = self.state.setdefault("pendingCreates", {})
         self.account = None
         self.choices = {}
+        self.changes = []
 
     def result(self, status, message, **fields):
         return dict(
@@ -186,11 +190,52 @@ class Manager:
             **fields,
         )
 
+    def field_change(self, resource, field, before, after, *, redacted=False):
+        if before == after:
+            return
+        if isinstance(before, list) and isinstance(after, list):
+            old = {digest(item) for item in before}
+            new = {digest(item) for item in after}
+            summary = f"{len(old - new)} removed, {len(new - old)} added"
+            if old == new:
+                summary = "order changed"
+        elif redacted:
+            if before and after:
+                summary = "replace configured value (redacted)"
+            else:
+                summary = "configured → unset" if before else "unset → configured"
+        elif isinstance(after, bool):
+            summary = ("on" if before else "off") + " → " + ("on" if after else "off")
+        else:
+            summary = f"{before} → {after}"
+        line = f"{resource} · {field}: {summary}"
+        self.changes.append(line if len(line) <= 600 else f"{resource} · {field}: value changed")
+
     def review(self, key, description, snapshot):
         fingerprint = digest([self.account, self.host, key, description, snapshot])
         if self.action != "sync" or self.approval != fingerprint:
             return self.result("review", description, review=fingerprint)
         return None
+
+    def prepare_create(self, key, path, body, description, *, manual=False):
+        intent = digest([self.account, self.host, key, path, body])
+        previous = self.creates.get(key)
+        if previous and previous["intent"] == intent and self.continuation == previous["continuation"]:
+            return None
+        if previous:
+            message = "Check Cloudflare for the previous create before approving another attempt. " + description
+            review = self.review(key, message, [previous, intent])
+            if review:
+                return review
+        elif manual:
+            review = self.review(key, description, intent)
+            if review:
+                return review
+        if self.action != "sync":
+            return self.result("progress", description)
+        continuation = secrets.token_hex(32)
+        self.creates[key] = {"intent": intent, "continuation": continuation}
+        return self.result("progress", "Prepared: " + description, continuation=continuation)
 
     def change(
         self, key, method, path, body, description, *, existing=None, manual=False
@@ -205,15 +250,20 @@ class Manager:
                 return pending
         if self.action != "sync":
             return self.result("progress", description)
+        if method == "POST":
+            prepared = self.prepare_create(key, path, body, description)
+            if prepared:
+                return prepared
         response = self.api.call(method, path, body)
         identity = checked_id((response or {}).get("id") or current_id)
+        self.creates.pop(key, None)
         self.ownership[key] = {
             **saved,
             "id": identity,
             "created": not existing or saved.get("created", False),
         }
         if key.startswith("app:") and method == "POST":
-            self.ownership[key].update(url=body["domain"], links=body["policies"])
+            self.ownership[key].update(createdId=identity, url=body["domain"], links=body["policies"])
         return self.result("progress", description)
 
     def tunnels(self):
@@ -308,23 +358,29 @@ class Manager:
                     "Service token expired. Choose a replacement token or issue a new name.",
                 )
             if self.ownership.get(key, {}).get("id") != token["id"]:
+                message = f"Authorize existing service token {token['id']} for selected OAuth endpoints."
+                if key in self.creates:
+                    message += " Its one-time secret cannot be recovered. Choose a new name if you need a replacement."
                 review = self.review(
                     key,
-                    f"Authorize existing service token {token['id']} for selected OAuth endpoints.",
-                    token["id"],
+                    message,
+                    [token["id"], token["name"], token["client_id"], token.get("expires_at")],
                 )
                 if review:
                     return None, review
                 self.ownership[key] = {"id": token["id"], "created": False}
+                self.creates.pop(key, None)
                 return None, self.result("progress", "Service token adopted.")
             return token, None
         check(not ident, "Selected service token is unavailable.")
-        review = self.review(
-            key, f"Issue one new service token named {name} for 720 hours.", name
+        body = {"name": name, "duration": "720h"}
+        prepared = self.prepare_create(
+            key, path, body, f"Issue one new service token named {name} for 720 hours.", manual=True
         )
-        if review:
-            return None, review
-        token = self.api.call("POST", path, {"name": name, "duration": "720h"})
+        if prepared:
+            return None, prepared
+        token = self.api.call("POST", path, body)
+        self.creates.pop(key, None)
         self.ownership[key] = {"id": checked_id(token["id"]), "created": True}
         credentials = {k: token[k] for k in ("client_id", "client_secret")}
         return None, self.result(
@@ -355,6 +411,13 @@ class Manager:
         policy = matches[0]
         ident = checked_id(policy["id"])
         current = self.api.call("GET", api + "/" + ident)
+        resource = "Policy " + ident
+        self.field_change(resource, "Name", current.get("name"), name, redacted=True)
+        before = current.get("decision")
+        if before not in ("allow", "deny", "bypass", "non_identity"):
+            before = "other"
+        self.field_change(resource, "Decision", before, decision)
+        self.field_change(resource, "Include selectors", current.get("include") or [], include)
         if own.get("id") != ident:
             review = self.review(
                 key,
@@ -364,6 +427,7 @@ class Manager:
             if review:
                 return None, review
             self.ownership[key] = {"id": ident, "created": False}
+            self.creates.pop(key, None)
             return None, self.result("progress", "Policy adopted.")
         for field in ("require", "exclude"):
             wanted[field] = current.get(field, [])
@@ -446,6 +510,11 @@ class Manager:
                 "httpHostHeader": self.host,
             },
         }
+        resource = "Tunnel " + tunnel
+        self.field_change(resource, "Hostname", before.get("hostname", "unset"), self.host)
+        self.field_change(resource, "Origin service", before.get("service"), desired["service"], redacted=True)
+        self.field_change(resource, "Origin Host header", before.get("originRequest", {}).get("httpHostHeader"),
+                          self.host, redacted=True)
         binding = {
             "account": self.account,
             "tunnel": tunnel,
@@ -501,6 +570,9 @@ class Manager:
                     "DNS conflicts with this tunnel. Existing records are preserved.",
                 )
                 record = records[0]
+                resource = "DNS record " + checked_id(record["id"])
+                self.field_change(resource, "CNAME target", record["content"].rstrip("."), cname, redacted=True)
+                self.field_change(resource, "Proxied", record.get("proxied", False), True)
                 return self.change(
                     key,
                     "PATCH",
@@ -509,6 +581,7 @@ class Manager:
                     f"Repair owned DNS record {record['id']}.",
                     existing=record,
                 )
+            self.creates.pop("dns:" + zone, None)
         else:
             return self.change(
                 "dns:" + zone,
@@ -593,6 +666,17 @@ class Manager:
             or existing_policy_ids != policy_ids
             or (current.get("read_service_tokens_from_header") or "") != header
         )
+        resource = "Access application " + ident
+        self.field_change(resource, "Destination", domain, url)
+        self.field_change(resource, "Managed OAuth enabled", prior.get("enabled", False), True)
+        dcr = prior.get("dynamic_client_registration") or {}
+        self.field_change(resource, "Dynamic client registration", dcr.get("enabled", False), True)
+        self.field_change(resource, "Allowed redirect URIs", dcr.get("allowed_uris") or [], redirects)
+        self.field_change(resource, "Allow any loopback redirect", dcr.get("allow_any_on_loopback", False), False)
+        self.field_change(resource, "Allow any localhost redirect", dcr.get("allow_any_on_localhost", False), False)
+        self.field_change(resource, "Service credential header", current.get("read_service_tokens_from_header") or "",
+                          header, redacted=True)
+        self.field_change(resource, "Policy links", existing_policy_ids, policy_ids)
         # Removing an administrator-added policy link requires another explicit review.
         unknown = (
             set(existing_policy_ids) - set(saved.get("links", [])) - set(policy_ids)
@@ -607,8 +691,11 @@ class Manager:
             )
             if review:
                 return None, review
+            if saved.get("id") != ident:
+                saved = {"created": False}
             saved.update(id=ident, links=existing_policy_ids, url=domain)
             self.ownership[key] = saved
+            self.creates.pop(key, None)
             return None, self.result("progress", "Application management approved.")
         if changed:
             if self.action != "sync":
@@ -671,7 +758,7 @@ class Manager:
         review = self.review(
             "revoke",
             f"Permanently revoke plugin-issued service token {ident}.",
-            [ident, existing["name"]],
+            [ident, existing["name"], existing.get("client_id"), existing.get("expires_at")],
         )
         if review:
             return review
@@ -683,8 +770,12 @@ class Manager:
         saved = self.ownership[key]
         match = next((a for a in self.apps if a["id"] == saved["id"]), None)
         if not match or not saved.get("created"):
-            # Adopted applications and their historical protection stay in place.
             return None
+        if saved.get("createdId") != match["id"]:
+            # Older checkpoints could transfer their created flag across adoption.
+            saved["created"] = False
+            return self.result("progress", f"Retained Access application {match['id']}. "
+                               "Its legacy checkpoint lacks ID-bound creation evidence.")
         path = self.account + "/access/apps/" + checked_id(match["id"])
         current = self.api.call("GET", path)
         check(
@@ -692,19 +783,12 @@ class Manager:
             and set(references(current)) == set(saved.get("links", [])),
             "Retired application has externally changed destinations or policies. Review it in Cloudflare.",
         )
+        message = f"Delete plugin-created Access application {match['id']} at {saved['url']}."
         if saved.get("initialSettings") != extra_app_settings(current):
-            review = self.review(
-                key,
-                f"Retire plugin-created application {match['id']} with administrator-edited settings.",
-                current,
-            )
-            if review:
-                return review
-        if self.action != "sync":
-            return self.result(
-                "progress",
-                f"Remove plugin-created application {match['id']} after its origin route closed.",
-            )
+            message += " Its administrator-maintained settings have changed."
+        review = self.review(key, message, current)
+        if review:
+            return review
         self.api.call("DELETE", path)
         del self.ownership[key]
         return self.result("progress", "Retired the plugin-created Access application.")
@@ -863,7 +947,7 @@ class Manager:
 
 
 def reconcile(
-    action, hostname, config, targets, registry, state, approval, credentials
+    action, hostname, config, targets, registry, state, approval, credentials, continuation=""
 ):
     try:
         manager = Manager(
@@ -875,16 +959,19 @@ def reconcile(
             registry,
             state,
             approval,
+            continuation,
         )
         result = manager.reconcile()
         if action == "preview" or result["status"] == "review":
-            planned = []
+            planned = manager.changes.copy()
             for target, mode in sorted(targets.items()):
                 path = registry[target]["path"]
                 if mode in ("bearer", "both"):
                     planned.append(f"Native bearer · https://{hostname}{path}")
                 if mode in ("oauth", "both"):
                     planned.append(f"Managed OAuth · https://{hostname}/access{path}")
+            if len(planned) > 512:
+                planned[511:] = [f"{len(planned) - 511} more public endpoints."]
             result["preview"] = planned
         if action in ("preview", "discover"):
             result["state"] = state

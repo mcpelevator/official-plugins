@@ -1,6 +1,6 @@
 namespace: org.mcpelevator
 name: cloudflare
-version: 0.3.0
+version: 0.3.1
 summary: Manage Cloudflare Tunnel and Access for selected MCP servers and groups.
 license: MIT
 support: https://github.com/mcpelevator/official-plugins/issues
@@ -21,6 +21,7 @@ manifest:
     point: exposure.controller@1
     title: Cloudflare Tunnel and Access
     interval: 60
+    continuationVersion: 1
     hostnameOptionsFrom: zone
     modes:
       bearer: Native bearer

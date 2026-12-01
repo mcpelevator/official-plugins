@@ -30,6 +30,18 @@ PACKAGE = API + "/org.mcpelevator/cloudflare"
 CONTROL = PACKAGE + "/controller"
 
 
+def pack_for_host(tmp_path):
+    publisher = PLUGIN.parent
+    sdk = (ROOT / "backend" / "sdk").as_uri()
+    subprocess.run(
+        ["uvx", "--from", f"mcpelevator-recipe[publisher] @ {sdk}", "mcpe-plugin", "pack", "cloudflare"],
+        cwd=publisher, check=True,
+        env={**os.environ, "MCPE_VALIDATOR_HOST": str(ROOT),
+             "UV_PROJECT_ENVIRONMENT": str(tmp_path / "validator-environment")},
+    )
+    return (publisher / "dist/cloudflare/plugin.mcpe.json").read_bytes()
+
+
 def fixture_worker(tmp_path, monkeypatch, cloud, *, legacy_key=False):
     class Handler(BaseHTTPRequestHandler):
         def request_api(self):
@@ -93,9 +105,7 @@ def test_clean_install_same_bridge_and_removal(tmp_path, monkeypatch, auth):
     folder = tmp_path / "plugins" / "org.mcpelevator"
     folder.mkdir(parents=True)
     bundle = folder / "cloudflare.json"
-    publisher = PLUGIN.parent
-    subprocess.run([publisher / "pack", "cloudflare"], cwd=publisher, check=True)
-    bundle.write_bytes((publisher / "dist/cloudflare/plugin.mcpe.json").read_bytes())
+    bundle.write_bytes(pack_for_host(tmp_path))
     cloud = FakeCloud()
     api = fixture_worker(tmp_path, monkeypatch, cloud, legacy_key=auth == "global-key")
     try:
