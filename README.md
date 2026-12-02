@@ -11,7 +11,7 @@ Install from **Settings → Plugins → Install from GitHub**. Enter `mcpelevato
 
 Keep each plugin in a top-level folder. Give it one YAML descriptor with a unique name, namespace, three-part version, summary, license, support URL and SDK manifest. Reference a worker or skill guide by a path relative to that YAML. Other plugins in the repository can use their own version numbers.
 
-To publish, merge the YAML and its referenced files into the default branch. To update a plugin, change the files and bump its version in the same change. Administrators can then use **Check for updates**. The running version stays active until they approve the new package. Submit this repository URL to request registry review for each new version. [Community submission guide](https://github.com/mcpelevator/plugin-registry/blob/main/CONTRIBUTING.md)
+To publish, merge the YAML and its referenced files into the default branch. To update a plugin, change the files and bump its version in the same change. Administrators can then use **Check for updates**. The running version stays active until they approve the new package. The community registry’s trust policy determines how published versions enter its directory. A trusted publisher only needs to merge the version here. [Community submission guide](https://github.com/mcpelevator/plugin-registry/blob/main/CONTRIBUTING.md)
 
 ## Local development
 
