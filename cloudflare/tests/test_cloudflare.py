@@ -216,6 +216,89 @@ class Reconciliation(unittest.TestCase):
                 break
         self.assertIn("native bearer path", result["message"])
 
+    def global_app(self, domain=HOST):
+        return self.cloud.call(
+            "POST", APP, {"name": "global", "domain": domain, "type": "self_hosted", "policies": []}
+        )
+
+    def converge_to_exposure(self):
+        approval = ""
+        for _ in range(35):
+            result = self.step(approval=approval)
+            if result.get("exposure"):
+                return result
+            self.assertIn(result["status"], ("review", "progress"), result["message"])
+            approval = result.get("review", "")
+        self.fail("No exposure review")
+
+    def test_bypass_mode_exempts_only_the_native_path_after_an_exposure_review(self):
+        broad = self.global_app()
+        self.targets = {"id1": "bypass"}
+        review = self.converge_to_exposure()
+        self.assertEqual(review["status"], "review")
+        self.assertEqual(review["exposure"], ["/s/example/mcp"])
+        self.assertIn(broad["id"], review["message"])
+        self.assertIn("bearer token becomes its only check", review["message"])
+        self.assertEqual(set(self.cloud.collections[APP]), {broad["id"]})
+        # Preview repeats the same review without writing anything.
+        writes = len(self.cloud.writes)
+        self.assertEqual(self.step("preview")["review"], review["review"])
+        self.assertEqual(len(self.cloud.writes), writes)
+        self.step(approval=review["review"])
+        ready = self.converge()
+        self.assertEqual(
+            ready["endpoints"], [{"path": "/s/example/mcp", "target": "id1", "auth": "bearer"}]
+        )
+        exempt, = (a for a in self.cloud.collections[APP].values() if a["id"] != broad["id"])
+        self.assertEqual(exempt["domain"], HOST + "/s/example/mcp")
+        policy = self.cloud.collections[POLICY][exempt["policies"][0]]
+        self.assertEqual((policy["decision"], policy["include"]), ("bypass", [{"everyone": {}}]))
+        self.assertEqual(self.cloud.collections[APP][broad["id"]]["policies"], [])
+        writes = len(self.cloud.writes)
+        self.assertEqual(self.step()["status"], "ready")
+        self.assertEqual(len(self.cloud.writes), writes)
+
+        # Leaving bypass mode reviews the deletion, then the broad app blocks again.
+        self.targets = {"id1": "bearer"}
+        retire = self.step()
+        self.assertEqual(retire["status"], "review")
+        self.assertIn("sign-in applies to this path again", retire["message"])
+        self.assertFalse(retire.get("exposure"))
+        self.step(approval=retire["review"])
+        self.assertNotIn(exempt["id"], self.cloud.collections[APP])
+        blocked = self.step()
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("Native bearer outside Access", blocked["message"])
+
+    def test_bypass_app_changed_outside_the_plugin_blocks(self):
+        self.global_app()
+        self.targets = {"id1": "bypass"}
+        self.step(approval=self.converge_to_exposure()["review"])
+        self.converge()
+        exempt, = (a for a in self.cloud.collections[APP].values() if a["name"].startswith("MCP bypass"))
+        exempt["policies"] = []
+        result = self.step()
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn(exempt["id"], result["message"])
+
+    def test_bypass_refuses_an_administrator_app_on_the_exact_path(self):
+        self.global_app(HOST + "/s/example/mcp")
+        self.targets = {"id1": "bypass"}
+        approval = ""
+        for _ in range(20):
+            result = self.step(approval=approval)
+            approval = result.get("review", "")
+            self.assertFalse(result.get("exposure"))
+            if result["status"] == "blocked":
+                break
+        self.assertIn("exact native path", result["message"])
+
+    def test_bypass_without_a_covering_app_creates_nothing(self):
+        self.targets = {"id1": "bypass"}
+        ready = self.converge()
+        self.assertEqual([e["path"] for e in ready["endpoints"]], ["/s/example/mcp"])
+        self.assertEqual(self.cloud.collections[APP], {})
+
     def test_service_credential_and_one_time_output(self):
         self.config.update(newToken="batch", singleHeader="X-Machine-Credentials")
         approval = ""

@@ -1,6 +1,6 @@
 # Cloudflare Tunnel and Access for mcpelevator
 
-This standalone plugin publishes selected MCP endpoints through one existing remotely managed tunnel and one public hostname. The same supervised server or group serves both URLs. Install it on a gateway that supports `exposure.controller@1` with `continuationVersion: 1` for single-use create operations. Its manifest, implementation, version, tests and build are in this directory. The stock container image copies only the host backend and frontend.
+This standalone plugin publishes selected MCP endpoints through one existing remotely managed tunnel and one public hostname. The same supervised server or group serves both URLs. Install it on a gateway that supports `exposure.controller@1` with `continuationVersion: 1` for single-use create operations and `exposureReviewVersion: 1` for confirmed Access exemptions. Its manifest, implementation, version, tests and build are in this directory. The stock container image copies only the host backend and frontend.
 
 ## Install
 
@@ -11,7 +11,7 @@ This standalone plugin publishes selected MCP endpoints through one existing rem
 5. In **Identity policy**, enter permitted emails and each client's exact callback URI, one per line. The plugin disables unrestricted localhost and loopback redirects. For clients using ephemeral callback ports, verify that the client can use a fixed registered callback. Configure an existing identity provider and run the tunnel connector before publishing.
 6. In **Endpoints**, choose a mode for each server or group. Save and review **Synchronization**. Preview and adoption show the resource ID and the managed fields that would change. For example, changing the OAuth redirect list displays the number of URIs removed and added. Identity selectors, callback values, credential headers and previous origin details stay redacted. Approve only after checking them. The worker checkpoints each create before dispatch, then reads the result back on a later pass. Once status is **ready**, copy a recipe.
 
-Saving reserves the hostname immediately and closes all undeclared routes on it, including the dashboard, REST mirrors, and control API. Use a public hostname dedicated to these MCP routes. Existing wildcard Access apps that cover a native bearer path must be narrowed by their administrator. The plugin keeps the origin closed during that conflict.
+Saving reserves the hostname immediately and closes all undeclared routes on it, including the dashboard, REST mirrors, and control API. Use a public hostname dedicated to these MCP routes. An existing broader Access app, such as one covering the whole hostname, blocks **Native bearer** and **Both** on that path and keeps the origin closed. Narrow the app yourself, or choose **Native bearer outside Access** for that endpoint. See [Exempt a native path from a broader Access app](#exempt-a-native-path-from-a-broader-access-app).
 
 ### Export for an offline gateway
 
@@ -86,6 +86,7 @@ A token with read-only DNS access works when the correct proxied CNAME already e
 | Native bearer | `/s/example/mcp` | Closed |
 | Managed OAuth | Closed | `/access/s/example/mcp` |
 | Both | `/s/example/mcp` | `/access/s/example/mcp` |
+| Native bearer outside Access | `/s/example/mcp`, exempt from broader Access apps | Closed |
 
 Replace `/s/example` with `/g/team` for a group. Private controls the direct public endpoint. An explicitly published group can serve its eligible members through its own authenticated endpoint. Manage group membership as part of its access policy.
 
@@ -95,11 +96,21 @@ Replace `/s/example` with `/g/team` for a group. Private controls the direct pub
 | Native bearer token | Enter `https://mcp.example.com/s/example/mcp` and send `Authorization: Bearer <MCPE_TOKEN>`. Scope a server token to its server ID, or a group token to `group:<name>`. |
 | Two custom headers | Use the Access URL. Send `CF-Access-Client-Id` and `CF-Access-Client-Secret` on every request. |
 | One raw custom header | Configure the same dedicated header on the app and client. Send the JSON value `{"cf-access-client-id":"<ID>","cf-access-client-secret":"<SECRET>"}`. An explicit `Authorization` single-header setting also requires sending raw JSON. |
-| A fixed `Bearer <value>` field only | Use the native endpoint and a scoped mcpelevator bearer token. A fixed Bearer prefix cannot carry the raw service-credential JSON. |
+| A fixed `Bearer <value>` field only, such as the claude.ai **API key** sign-in | Use the native endpoint and a scoped mcpelevator bearer token. A fixed Bearer prefix cannot carry the raw service-credential JSON. If an Access app covers the whole hostname, choose **Native bearer outside Access**. |
 
 The client sends service credentials to Cloudflare on the inbound connection. Its Service Auth policy names the selected token. The origin verifies Cloudflare's signed app assertion and the allowed `common_name`. A human identity must carry an allowed email. Machine credentials never go to the MCP upstream. Client recipes use placeholders. Paste credentials into the client's protected secret store using syntax that client supports. [Application token claims](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/) · [Service-token headers](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/)
 
 To issue a token, enter a fresh name and approve issuance. Retrieve its client ID and secret once from Synchronization and save both. A new token lasts 720 hours. To rotate, choose a fresh name, approve the replacement, update clients, and optionally enter the old token ID for separately approved revocation. A token selected from another administrator is retained. If issuance is interrupted, discovery looks for the token before any retry. If the token is visible, review adoption. Choose a new name to replace a lost one-time secret. If discovery finds nothing after an interrupted create, check the Cloudflare account and audit log before approving another attempt. Ordinary reconciliation keeps the previous attempt pending.
+
+## Exempt a native path from a broader Access app
+
+Choose **Native bearer outside Access** for an endpoint when an Access app you manage elsewhere covers its native path, for example an app protecting the whole hostname. Clients that send a fixed bearer token, such as the claude.ai custom connector's **API key** option, can't pass Access sign-in.
+
+1. Synchronization stops on a review that names the exact URL and every Access app covering it. The dashboard asks you to confirm that Cloudflare will stop asking for sign-in on that path. The gateway refuses the approval without that confirmation.
+2. After approval the plugin creates one self-hosted Access app for that exact path with a reusable **Bypass** policy. Access applies the most specific path, so the broader app keeps protecting every other path. Nothing else changes in the broader app.
+3. The gateway still requires a scoped mcpelevator bearer token on the path, whatever auth the server itself uses. Every other path on the reserved hostname stays closed at the origin. Disabling the plugin or making the endpoint Private also closes the path at the origin.
+
+Switching the endpoint to another mode reviews deleting the bypass app, after which Access sign-in applies to the path again. If the bypass app's path or policy is changed in Cloudflare, synchronization blocks until you restore it. An administrator app on the exact native path is never replaced.
 
 ## Ownership, recovery and security
 
