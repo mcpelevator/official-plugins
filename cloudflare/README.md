@@ -1,6 +1,6 @@
 # Cloudflare Tunnel and Access for mcpelevator
 
-This standalone plugin publishes selected MCP endpoints through one existing remotely managed tunnel and one public hostname. The same supervised server or group serves both URLs. Install it on a gateway that supports `exposure.controller@1` with `continuationVersion: 1` for single-use create operations and `exposureReviewVersion: 1` for confirmed Access exemptions. Its manifest, implementation, version, tests and build are in this directory. The stock container image copies only the host backend and frontend.
+This standalone plugin publishes selected MCP endpoints through one existing remotely managed tunnel and one public hostname. The same supervised server or group serves both URLs. Install it on a gateway that supports `exposure.controller@1` with `continuationVersion: 1` for single-use create operations and `exposureReviewVersion: 1` for confirmed Access exemptions. It also adds `ui.menu@1` entries: **Cloudflare** in the sidebar's Instance section, **Publish through Cloudflare** in each server's **More** menu, and command palette entries to resynchronize, preview changes or open Cloudflare Zero Trust. Its manifest, implementation, version, tests and build are in this directory. The stock container image copies only the host backend and frontend.
 
 ## Install
 

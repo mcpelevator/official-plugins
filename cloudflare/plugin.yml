@@ -112,3 +112,28 @@ manifest:
       label: Single service-credential header (optional)
       hint: For example, X-Machine-Credentials. The client sends a JSON object as
         its value.
+  - id: open
+    point: ui.menu@1
+    menu: navigation
+    label: Cloudflare
+    open: status
+  - id: publish
+    point: ui.menu@1
+    menu: server.actions
+    label: Publish through Cloudflare
+    open: targets
+  - id: resync
+    point: ui.menu@1
+    menu: palette
+    label: Resynchronize Cloudflare
+    run: sync
+  - id: preview
+    point: ui.menu@1
+    menu: palette
+    label: Preview Cloudflare changes
+    run: preview
+  - id: console
+    point: ui.menu@1
+    menu: palette
+    label: Open Cloudflare Zero Trust
+    href: https://one.dash.cloudflare.com/
