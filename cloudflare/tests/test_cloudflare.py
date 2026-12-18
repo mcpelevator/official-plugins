@@ -293,6 +293,82 @@ class Reconciliation(unittest.TestCase):
                 break
         self.assertIn("exact native path", result["message"])
 
+    def bypass_ready(self):
+        broad = self.global_app()
+        self.targets = {"id1": "bypass"}
+        self.step(approval=self.converge_to_exposure()["review"])
+        self.converge()
+        exempt, = (a for a in self.cloud.collections[APP].values() if a["name"].startswith("MCP bypass"))
+        return broad, exempt
+
+    def test_owned_bypass_is_verified_after_the_broad_app_goes(self):
+        broad, exempt = self.bypass_ready()
+        del self.cloud.collections[APP][broad["id"]]
+        exempt["policies"] = []
+        result = self.step()
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn(exempt["id"], result["message"])
+
+    def test_bypass_policy_with_added_exclusions_blocks(self):
+        _, exempt = self.bypass_ready()
+        self.cloud.collections[POLICY][exempt["policies"][0]]["exclude"] = [{"everyone": {}}]
+        result = self.step()
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("require or exclude", result["message"])
+
+    def test_interrupted_bypass_create_is_adopted_after_a_review(self):
+        self.global_app()
+        self.targets = {"id1": "bypass"}
+        original = self.cloud.call
+
+        def interrupt(method, path, body=None):
+            result = original(method, path, body)
+            if method == "POST" and path == APP and body["name"].startswith("MCP bypass"):
+                raise plugin.Stop("retry", "Connection interrupted after application creation")
+            return result
+
+        with patch.object(self.cloud, "call", side_effect=interrupt):
+            approval = ""
+            for _ in range(20):
+                step = self.step(approval=approval)
+                approval = step.get("review", "")
+                if step["status"] == "retry":
+                    break
+            self.assertEqual(step["status"], "retry")
+        resumed = self.step()
+        self.assertEqual(resumed["status"], "review")
+        self.assertIn("interrupted create", resumed["message"])
+        self.assertEqual(resumed["exposure"], ["/s/example/mcp"])
+        self.step(approval=resumed["review"])
+        self.converge()
+        self.assertEqual(sum(a["name"].startswith("MCP bypass") for a in self.cloud.collections[APP].values()), 1)
+
+    def test_renamed_endpoint_moves_its_bypass_after_a_review(self):
+        _, exempt = self.bypass_ready()
+        self.registry["id1"] = {"path": "/s/renamed/mcp"}
+        moved = self.step()
+        self.assertEqual(moved["status"], "review")
+        self.assertIn("Move Access bypass application", moved["message"])
+        self.assertEqual(moved["exposure"], ["/s/renamed/mcp"])
+        self.step(approval=moved["review"])
+        self.converge()
+        self.assertEqual(plugin.addresses(self.cloud.collections[APP][exempt["id"]]), [HOST + "/s/renamed/mcp"])
+
+    def test_retained_adopted_app_still_blocks_a_native_bearer_path(self):
+        admin = self.global_app(HOST + "/access/s/example/mcp")
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        self.cloud.collections[APP][admin["id"]]["destinations"] = [{"type": "public", "uri": HOST}]
+        self.targets = {"id1": "bearer"}
+        approval = ""
+        for _ in range(10):
+            result = self.step(approval=approval)
+            approval = result.get("review", "")
+            if result["status"] in ("blocked", "ready"):
+                break
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("native bearer path", result["message"])
+
     def test_bypass_without_a_covering_app_creates_nothing(self):
         self.targets = {"id1": "bypass"}
         ready = self.converge()

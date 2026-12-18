@@ -407,7 +407,7 @@ class Manager:
             outputs={"token_" + token["id"].replace("-", ""): json.dumps(credentials)},
         )
 
-    def policy(self, key, decision, include):
+    def policy(self, key, decision, include, *, strict=False):
         api = self.account + "/access/policies"
         name = "mcpe-" + digest([self.host, key])[:18]
         wanted = {
@@ -447,6 +447,13 @@ class Manager:
             self.ownership[key] = {"id": ident, "created": False}
             self.creates.pop(key, None)
             return None, self.result("progress", "Policy adopted.")
+        if strict:
+            # An added require or exclude rule would quietly stop exempting some clients.
+            check(
+                not current.get("require") and not current.get("exclude"),
+                f"Bypass policy {ident} has require or exclude rules added outside the plugin. "
+                "Remove them in Cloudflare so every bearer client is exempt.",
+            )
         for field in ("require", "exclude"):
             wanted[field] = current.get(field, [])
         if any(
@@ -815,24 +822,72 @@ class Manager:
     def bypass(self, target, url, covering):
         """Exempt one native bearer path from broader Access apps, after a review."""
         key = "bypass:" + target
-        check(
-            not any(url in addresses(a) for a in covering),
-            "An Access application already targets this exact native path. Remove it or choose Native bearer.",
-        )
-        policy, step = self.policy("bypass", "bypass", [{"everyone": {}}])
-        if step:
-            return step
         path = self.account + "/access/apps"
         saved = self.ownership.get(key, {})
-        if any(a["id"] == saved.get("id") for a in self.apps):
-            current = self.api.call("GET", path + "/" + checked_id(saved["id"]))
+        owned = any(a["id"] == saved.get("id") for a in self.apps)
+        exact = [a for a in self.apps if url in addresses(a) and a["id"] != saved.get("id")]
+        pending = key in self.creates
+        check(
+            not exact or (pending and not owned and len(exact) == 1),
+            "An Access application already targets this exact native path. Remove it or choose Native bearer.",
+        )
+        if not owned and not exact and not covering:
+            return None
+        policy, step = self.policy("bypass", "bypass", [{"everyone": {}}], strict=True)
+        if step:
+            return step
+        exposure = [self.registry[target]["path"]]
+        if exact:
+            # A create whose response was lost: adopt it only if it is exactly what was sent.
+            ident = checked_id(exact[0]["id"])
+            current = self.api.call("GET", path + "/" + ident)
             check(
                 current.get("type") == "self_hosted"
+                and current.get("name") == "MCP bypass " + url
                 and addresses(current) == [url]
                 and references(current) == [policy],
-                f"Access bypass application {saved['id']} changed outside the plugin. Review it in Cloudflare.",
+                "An Access application already targets this exact native path. Remove it or choose Native bearer.",
             )
-            return None
+            review = self.review(
+                key,
+                f"Adopt Access bypass application {ident} at https://{url}. It matches the interrupted create. "
+                "Cloudflare doesn't ask for sign-in on this path, so mcpelevator's scoped bearer token is its only check.",
+                current,
+            )
+            if review:
+                review["exposure"] = exposure
+                return review
+            self.creates.pop(key, None)
+            self.ownership[key] = {"id": ident, "created": True, "createdId": ident, "url": url, "links": [policy]}
+            return self.result("progress", "Adopted the Access bypass application.")
+        if owned:
+            ident = checked_id(saved["id"])
+            current = self.api.call("GET", path + "/" + ident)
+            check(
+                current.get("type") == "self_hosted"
+                and addresses(current) in ([url], [saved.get("url")])
+                and references(current) == [policy],
+                f"Access bypass application {ident} changed outside the plugin. Review it in Cloudflare.",
+            )
+            if addresses(current) == [url]:
+                return None
+            # The endpoint was renamed: move the exemption to its new path after a review.
+            body = {**current, "name": "MCP bypass " + url, "domain": url,
+                    "destinations": [{"type": "public", "uri": url}]}
+            if "self_hosted_domains" in body:
+                body["self_hosted_domains"] = [url]
+            review = self.review(
+                key,
+                f"Move Access bypass application {ident} from https://{saved['url']} to https://{url}. "
+                "Sign-in applies to the old path again and stops on the new one.",
+                [current, url],
+            )
+            if review:
+                review["exposure"] = exposure
+                return review
+            self.api.call("PUT", path + "/" + ident, body)
+            saved["url"] = url
+            return self.result("progress", "Moved the Access bypass application. Waiting for readback.")
         body = {
             "name": "MCP bypass " + url,
             "type": "self_hosted",
@@ -851,7 +906,7 @@ class Manager:
         )
         if prepared:
             if prepared["status"] == "review":
-                prepared["exposure"] = [self.registry[target]["path"]]
+                prepared["exposure"] = exposure
             return prepared
         ident = checked_id(self.api.call("POST", path, body)["id"])
         self.creates.pop(key, None)
@@ -949,17 +1004,19 @@ class Manager:
             path = self.registry[target]["path"]
             url = "https://" + self.host
             if mode in ("both", "bearer", "bypass"):
+                # Every Access app counts except this endpoint's own exemption.
+                own = self.ownership.get("bypass:" + target, {}).get("id")
                 covering = [
                     app for app in self.apps
-                    if app["id"] not in self.app_ids
+                    if app["id"] != own
                     and any(overlaps(domain, self.host + path) for domain in addresses(app))
                 ]
-                if covering:
-                    check(
-                        mode == "bypass",
-                        "An Access application also covers a native bearer path. Narrow it, or choose "
-                        "Native bearer outside Access to exempt the path after review.",
-                    )
+                check(
+                    not covering or mode == "bypass",
+                    "An Access application also covers a native bearer path. Narrow it, or choose "
+                    "Native bearer outside Access to exempt the path after review.",
+                )
+                if mode == "bypass":
                     step = self.bypass(target, self.host + path, covering)
                     if step:
                         return step
