@@ -870,6 +870,8 @@ class Manager:
                 f"Access bypass application {ident} changed outside the plugin. Review it in Cloudflare.",
             )
             if addresses(current) == [url]:
+                # Readback confirms the path, including after a move whose response was lost.
+                saved["url"] = url
                 return None
             # The endpoint was renamed: move the exemption to its new path after a review.
             body = {**current, "name": "MCP bypass " + url, "domain": url,

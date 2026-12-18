@@ -354,6 +354,27 @@ class Reconciliation(unittest.TestCase):
         self.converge()
         self.assertEqual(plugin.addresses(self.cloud.collections[APP][exempt["id"]]), [HOST + "/s/renamed/mcp"])
 
+    def test_interrupted_bypass_move_can_still_be_retired(self):
+        _, exempt = self.bypass_ready()
+        self.registry["id1"] = {"path": "/s/renamed/mcp"}
+        moved = self.step()
+        original = self.cloud.call
+
+        def interrupt(method, path, body=None):
+            result = original(method, path, body)
+            if method == "PUT" and path.endswith(exempt["id"]):
+                raise plugin.Stop("retry", "Connection interrupted after the move")
+            return result
+
+        with patch.object(self.cloud, "call", side_effect=interrupt):
+            self.assertEqual(self.step(approval=moved["review"])["status"], "retry")
+        self.converge()
+        self.targets = {"id1": "bearer"}
+        retire = self.step()
+        self.assertEqual(retire["status"], "review", retire["message"])
+        self.step(approval=retire["review"])
+        self.assertNotIn(exempt["id"], self.cloud.collections[APP])
+
     def test_retained_adopted_app_still_blocks_a_native_bearer_path(self):
         admin = self.global_app(HOST + "/access/s/example/mcp")
         self.targets = {"id1": "oauth"}
