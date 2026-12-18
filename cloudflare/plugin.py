@@ -282,8 +282,14 @@ class Manager:
                     raise
                 missing.append(label)
 
-        options("account", "accounts", lambda: {
-            a["id"]: a["name"] for a in self.api.listing("/accounts")})
+        try:
+            options("account", "accounts", lambda: {
+                a["id"]: a["name"] for a in self.api.listing("/accounts")})
+        except Stop as exc:
+            if exc.http_status in (400, 401):
+                raise Stop("blocked", "Cloudflare didn't accept this credential. Paste an API token, "
+                           "or email:GlobalAPIKey for a legacy key.", http_status=exc.http_status) from None
+            raise
         account = self.config.get("account")
         if account and "accounts" not in missing and account not in self.choices["account"]:
             return self.result("discovered", "Choose an account accessible to this credential.")
@@ -303,6 +309,18 @@ class Manager:
                             and re.fullmatch(r"[a-z0-9.-]+", r["name"]) and len(r["name"]) <= 240}
                 options("publicHostname", "DNS hostnames", hostnames)
             options("tunnel", "tunnels", self.tunnels)
+            tunnel = self.config.get("tunnel")
+            if tunnel and tunnel in self.choices["tunnel"]:
+                def origins():
+                    path = f"{self.account}/cfd_tunnel/{checked_id(tunnel)}/configurations"
+                    rules = ((self.api.call("GET", path) or {}).get("config") or {}).get("ingress") or []
+                    found = {}
+                    for rule in rules:
+                        url = urlsplit(rule.get("service") or "")
+                        if url.scheme in ("http", "https") and url.hostname and not url.username:
+                            found.setdefault(f"{url.scheme}://{url.netloc}", f"{url.scheme}://{url.netloc}")
+                    return found
+                options("origin", "tunnel routes", origins)
             def team():
                 org = self.api.call("GET", self.account + "/access/organizations")
                 domain = (org or {}).get("auth_domain", "")

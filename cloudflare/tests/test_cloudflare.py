@@ -508,7 +508,9 @@ class AccountDiscovery(unittest.TestCase):
             self.assertIn(CONFIG["tunnel"], result["choices"]["tunnel"])
             self.assertIn("DNS zones", result["message"])
         with patch.object(cloud, "listing", side_effect=plugin.Stop("blocked", "Check credential", http_status=401)):
-            self.assertEqual(self.discover(cloud, {})["status"], "blocked")
+            rejected = self.discover(cloud, {})
+            self.assertEqual(rejected["status"], "blocked")
+            self.assertIn("didn't accept this credential", rejected["message"])
 
     def test_an_account_outside_the_returned_list_has_no_dependent_options(self):
         result = self.discover(FakeCloud(), {"account": "c" * 32})
@@ -522,6 +524,15 @@ class AccountDiscovery(unittest.TestCase):
                                       ("*.example.test", "A"), ("private.example.test", "TXT")])}
         choices = self.discover(cloud, CONFIG)["choices"]
         self.assertEqual(set(choices["publicHostname"]), {HOST, "example.test"})
+        self.assertFalse(cloud.writes)
+
+    def test_origin_choices_come_from_the_selected_tunnel_routes(self):
+        cloud = FakeCloud()
+        cloud.config["config"]["ingress"].insert(0, {"hostname": "a.example.test", "service": "https://user:pw@secret:1"})
+        cloud.config["config"]["ingress"].insert(0, {"hostname": "b.example.test", "service": "http://other:9000/x"})
+        choices = self.discover(cloud, CONFIG)["choices"]
+        self.assertEqual(choices["origin"], {"http://other:9000": "http://other:9000"})
+        self.assertNotIn("origin", self.discover(cloud, {**CONFIG, "tunnel": "d" * 32})["choices"])
         self.assertFalse(cloud.writes)
 
     def test_management_auth_headers(self):

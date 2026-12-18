@@ -75,7 +75,8 @@ manifest:
     - key: origin
       kind: text
       label: Origin reachable by cloudflared
-      hint: For example, http://127.0.0.1:8080 or http://mcpelevator:8080.
+      dependsOn: tunnel
+      hint: Offered from the tunnel's existing routes. For example, http://mcpelevator:8080.
     - key: emails
       stage: policy
       kind: lines
@@ -85,9 +86,11 @@ manifest:
       stage: policy
       kind: lines
       label: Allowed OAuth client redirect URIs
-      hint: One exact URI per line. Include the callback used by each client.
+      hint: One exact URI per line. Used only by Managed OAuth endpoints.
+      default: https://claude.ai/api/mcp/auth_callback
     - key: serviceToken
       stage: policy
+      advanced: true
       kind: text
       label: Service token
       dependsOn: account
@@ -95,6 +98,7 @@ manifest:
         Auth.
     - key: newToken
       stage: policy
+      advanced: true
       kind: text
       label: Provision a service token
       dependsOn: account
@@ -102,12 +106,14 @@ manifest:
         issue a replacement. Save the one-time credentials.
     - key: revokeToken
       stage: policy
+      advanced: true
       kind: text
       label: Revoke a previously issued token ID
       dependsOn: account
       hint: Deselect it first. Revocation requires a separate review.
     - key: singleHeader
       stage: policy
+      advanced: true
       kind: text
       label: Single service-credential header (optional)
       hint: For example, X-Machine-Credentials. The client sends a JSON object as
