@@ -282,8 +282,14 @@ class Manager:
                     raise
                 missing.append(label)
 
-        options("account", "accounts", lambda: {
-            a["id"]: a["name"] for a in self.api.listing("/accounts")})
+        try:
+            options("account", "accounts", lambda: {
+                a["id"]: a["name"] for a in self.api.listing("/accounts")})
+        except Stop as exc:
+            if exc.http_status in (400, 401):
+                raise Stop("blocked", "Cloudflare didn't accept this credential. Paste an API token, "
+                           "or email:GlobalAPIKey for a legacy key.", http_status=exc.http_status) from None
+            raise
         account = self.config.get("account")
         if account and "accounts" not in missing and account not in self.choices["account"]:
             return self.result("discovered", "Choose an account accessible to this credential.")
@@ -303,6 +309,18 @@ class Manager:
                             and re.fullmatch(r"[a-z0-9.-]+", r["name"]) and len(r["name"]) <= 240}
                 options("publicHostname", "DNS hostnames", hostnames)
             options("tunnel", "tunnels", self.tunnels)
+            tunnel = self.config.get("tunnel")
+            if tunnel and tunnel in self.choices["tunnel"]:
+                def origins():
+                    path = f"{self.account}/cfd_tunnel/{checked_id(tunnel)}/configurations"
+                    rules = ((self.api.call("GET", path) or {}).get("config") or {}).get("ingress") or []
+                    found = {}
+                    for rule in rules:
+                        url = urlsplit(rule.get("service") or "")
+                        if url.scheme in ("http", "https") and url.hostname and not url.username:
+                            found.setdefault(f"{url.scheme}://{url.netloc}", f"{url.scheme}://{url.netloc}")
+                    return found
+                options("origin", "tunnel routes", origins)
             def team():
                 org = self.api.call("GET", self.account + "/access/organizations")
                 domain = (org or {}).get("auth_domain", "")
@@ -389,7 +407,7 @@ class Manager:
             outputs={"token_" + token["id"].replace("-", ""): json.dumps(credentials)},
         )
 
-    def policy(self, key, decision, include):
+    def policy(self, key, decision, include, *, strict=False):
         api = self.account + "/access/policies"
         name = "mcpe-" + digest([self.host, key])[:18]
         wanted = {
@@ -429,6 +447,13 @@ class Manager:
             self.ownership[key] = {"id": ident, "created": False}
             self.creates.pop(key, None)
             return None, self.result("progress", "Policy adopted.")
+        if strict:
+            # An added require or exclude rule would quietly stop exempting some clients.
+            check(
+                not current.get("require") and not current.get("exclude"),
+                f"Bypass policy {ident} has require or exclude rules added outside the plugin. "
+                "Remove them in Cloudflare so every bearer client is exempt.",
+            )
         for field in ("require", "exclude"):
             wanted[field] = current.get(field, [])
         if any(
@@ -765,8 +790,7 @@ class Manager:
         self.api.call("DELETE", path + "/" + ident)
         return self.result("progress", "Service token revoked.")
 
-    def retire(self, target):
-        key = "app:" + target
+    def retire(self, key):
         saved = self.ownership[key]
         match = next((a for a in self.apps if a["id"] == saved["id"]), None)
         if not match or not saved.get("created"):
@@ -784,6 +808,8 @@ class Manager:
             "Retired application has externally changed destinations or policies. Review it in Cloudflare.",
         )
         message = f"Delete plugin-created Access application {match['id']} at {saved['url']}."
+        if key.startswith("bypass:"):
+            message += " Cloudflare Access sign-in applies to this path again."
         if saved.get("initialSettings") != extra_app_settings(current):
             message += " Its administrator-maintained settings have changed."
         review = self.review(key, message, current)
@@ -792,6 +818,102 @@ class Manager:
         self.api.call("DELETE", path)
         del self.ownership[key]
         return self.result("progress", "Retired the plugin-created Access application.")
+
+    def bypass(self, target, url, covering):
+        """Exempt one native bearer path from broader Access apps, after a review."""
+        key = "bypass:" + target
+        path = self.account + "/access/apps"
+        saved = self.ownership.get(key, {})
+        owned = any(a["id"] == saved.get("id") for a in self.apps)
+        exact = [a for a in self.apps if url in addresses(a) and a["id"] != saved.get("id")]
+        pending = key in self.creates
+        check(
+            not exact or (pending and not owned and len(exact) == 1),
+            "An Access application already targets this exact native path. Remove it or choose Native bearer.",
+        )
+        if not owned and not exact and not covering:
+            return None
+        policy, step = self.policy("bypass", "bypass", [{"everyone": {}}], strict=True)
+        if step:
+            return step
+        exposure = [self.registry[target]["path"]]
+        if exact:
+            # A create whose response was lost: adopt it only if it is exactly what was sent.
+            ident = checked_id(exact[0]["id"])
+            current = self.api.call("GET", path + "/" + ident)
+            check(
+                current.get("type") == "self_hosted"
+                and current.get("name") == "MCP bypass " + url
+                and addresses(current) == [url]
+                and references(current) == [policy],
+                "An Access application already targets this exact native path. Remove it or choose Native bearer.",
+            )
+            review = self.review(
+                key,
+                f"Adopt Access bypass application {ident} at https://{url}. It matches the interrupted create. "
+                "Cloudflare doesn't ask for sign-in on this path, so mcpelevator's scoped bearer token is its only check.",
+                current,
+            )
+            if review:
+                review["exposure"] = exposure
+                return review
+            self.creates.pop(key, None)
+            self.ownership[key] = {"id": ident, "created": True, "createdId": ident, "url": url, "links": [policy]}
+            return self.result("progress", "Adopted the Access bypass application.")
+        if owned:
+            ident = checked_id(saved["id"])
+            current = self.api.call("GET", path + "/" + ident)
+            check(
+                current.get("type") == "self_hosted"
+                and addresses(current) in ([url], [saved.get("url")])
+                and references(current) == [policy],
+                f"Access bypass application {ident} changed outside the plugin. Review it in Cloudflare.",
+            )
+            if addresses(current) == [url]:
+                # Readback confirms the path, including after a move whose response was lost.
+                saved["url"] = url
+                return None
+            # The endpoint was renamed: move the exemption to its new path after a review.
+            body = {**current, "name": "MCP bypass " + url, "domain": url,
+                    "destinations": [{"type": "public", "uri": url}]}
+            if "self_hosted_domains" in body:
+                body["self_hosted_domains"] = [url]
+            review = self.review(
+                key,
+                f"Move Access bypass application {ident} from https://{saved['url']} to https://{url}. "
+                "Sign-in applies to the old path again and stops on the new one.",
+                [current, url],
+            )
+            if review:
+                review["exposure"] = exposure
+                return review
+            self.api.call("PUT", path + "/" + ident, body)
+            saved["url"] = url
+            return self.result("progress", "Moved the Access bypass application. Waiting for readback.")
+        body = {
+            "name": "MCP bypass " + url,
+            "type": "self_hosted",
+            "domain": url,
+            "destinations": [{"type": "public", "uri": url}],
+            "policies": [policy],
+        }
+        apps = "; ".join(f"{a['id']} ({', '.join(addresses(a))})" for a in covering)
+        prepared = self.prepare_create(
+            key,
+            path,
+            body,
+            f"Exempt https://{url} from Cloudflare Access application {apps}. Cloudflare will stop "
+            "asking for sign-in on this path. mcpelevator's scoped bearer token becomes its only check.",
+            manual=True,
+        )
+        if prepared:
+            if prepared["status"] == "review":
+                prepared["exposure"] = exposure
+            return prepared
+        ident = checked_id(self.api.call("POST", path, body)["id"])
+        self.creates.pop(key, None)
+        self.ownership[key] = {"id": ident, "created": True, "createdId": ident, "url": url, "links": [policy]}
+        return self.result("progress", "Created the Access bypass application. Waiting for readback.")
 
     def reconcile(self):
         if self.action == "discover":
@@ -845,20 +967,24 @@ class Manager:
         )
         self.apps = self.api.listing(self.account + "/access/apps")
         self.app_ids = {
-            v["id"] for k, v in self.ownership.items() if k.startswith("app:")
+            v["id"] for k, v in self.ownership.items() if k.startswith(("app:", "bypass:"))
         }
         for key in list(self.ownership):
-            if key.startswith("app:") and key[4:] not in selected:
-                step = self.retire(key[4:])
+            kind, _, target = key.partition(":")
+            if (kind == "app" and target not in selected) or (
+                kind == "bypass" and self.targets.get(target) != "bypass"
+            ):
+                step = self.retire(key)
                 if step:
                     return step
         token = None
         policy_ids = []
+        if selected or "bypass" in self.targets.values():
+            self.policies = self.api.listing(self.account + "/access/policies")
         if selected:
             token, step = self.token()
             if step:
                 return step
-            self.policies = self.api.listing(self.account + "/access/policies")
             allow, step = self.policy(
                 "human", "allow", [{"email": {"email": email}} for email in emails]
             )
@@ -879,15 +1005,23 @@ class Manager:
         for target, mode in sorted(self.targets.items()):
             path = self.registry[target]["path"]
             url = "https://" + self.host
-            if mode in ("both", "bearer"):
+            if mode in ("both", "bearer", "bypass"):
+                # Every Access app counts except this endpoint's own exemption.
+                own = self.ownership.get("bypass:" + target, {}).get("id")
+                covering = [
+                    app for app in self.apps
+                    if app["id"] != own
+                    and any(overlaps(domain, self.host + path) for domain in addresses(app))
+                ]
                 check(
-                    not any(
-                        overlaps(domain, self.host + path)
-                        for app in self.apps
-                        for domain in addresses(app)
-                    ),
-                    "An Access application also covers a native bearer path. Narrow it before resynchronizing.",
+                    not covering or mode == "bypass",
+                    "An Access application also covers a native bearer path. Narrow it, or choose "
+                    "Native bearer outside Access to exempt the path after review.",
                 )
+                if mode == "bypass":
+                    step = self.bypass(target, self.host + path, covering)
+                    if step:
+                        return step
                 endpoints.append({"path": path, "target": target, "auth": "bearer"})
                 recipes[path + " bearer"] = recipe(
                     url + path, {"Authorization": "Bearer <MCPE_TOKEN>"}
@@ -968,6 +1102,8 @@ def reconcile(
                 path = registry[target]["path"]
                 if mode in ("bearer", "both"):
                     planned.append(f"Native bearer · https://{hostname}{path}")
+                if mode == "bypass":
+                    planned.append(f"Native bearer outside Access · https://{hostname}{path}")
                 if mode in ("oauth", "both"):
                     planned.append(f"Managed OAuth · https://{hostname}/access{path}")
             if len(planned) > 512:

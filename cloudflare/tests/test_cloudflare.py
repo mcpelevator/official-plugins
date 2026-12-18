@@ -216,6 +216,186 @@ class Reconciliation(unittest.TestCase):
                 break
         self.assertIn("native bearer path", result["message"])
 
+    def global_app(self, domain=HOST):
+        return self.cloud.call(
+            "POST", APP, {"name": "global", "domain": domain, "type": "self_hosted", "policies": []}
+        )
+
+    def converge_to_exposure(self):
+        approval = ""
+        for _ in range(35):
+            result = self.step(approval=approval)
+            if result.get("exposure"):
+                return result
+            self.assertIn(result["status"], ("review", "progress"), result["message"])
+            approval = result.get("review", "")
+        self.fail("No exposure review")
+
+    def test_bypass_mode_exempts_only_the_native_path_after_an_exposure_review(self):
+        broad = self.global_app()
+        self.targets = {"id1": "bypass"}
+        review = self.converge_to_exposure()
+        self.assertEqual(review["status"], "review")
+        self.assertEqual(review["exposure"], ["/s/example/mcp"])
+        self.assertIn(broad["id"], review["message"])
+        self.assertIn("bearer token becomes its only check", review["message"])
+        self.assertEqual(set(self.cloud.collections[APP]), {broad["id"]})
+        # Preview repeats the same review without writing anything.
+        writes = len(self.cloud.writes)
+        self.assertEqual(self.step("preview")["review"], review["review"])
+        self.assertEqual(len(self.cloud.writes), writes)
+        self.step(approval=review["review"])
+        ready = self.converge()
+        self.assertEqual(
+            ready["endpoints"], [{"path": "/s/example/mcp", "target": "id1", "auth": "bearer"}]
+        )
+        exempt, = (a for a in self.cloud.collections[APP].values() if a["id"] != broad["id"])
+        self.assertEqual(exempt["domain"], HOST + "/s/example/mcp")
+        policy = self.cloud.collections[POLICY][exempt["policies"][0]]
+        self.assertEqual((policy["decision"], policy["include"]), ("bypass", [{"everyone": {}}]))
+        self.assertEqual(self.cloud.collections[APP][broad["id"]]["policies"], [])
+        writes = len(self.cloud.writes)
+        self.assertEqual(self.step()["status"], "ready")
+        self.assertEqual(len(self.cloud.writes), writes)
+
+        # Leaving bypass mode reviews the deletion, then the broad app blocks again.
+        self.targets = {"id1": "bearer"}
+        retire = self.step()
+        self.assertEqual(retire["status"], "review")
+        self.assertIn("sign-in applies to this path again", retire["message"])
+        self.assertFalse(retire.get("exposure"))
+        self.step(approval=retire["review"])
+        self.assertNotIn(exempt["id"], self.cloud.collections[APP])
+        blocked = self.step()
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertIn("Native bearer outside Access", blocked["message"])
+
+    def test_bypass_app_changed_outside_the_plugin_blocks(self):
+        self.global_app()
+        self.targets = {"id1": "bypass"}
+        self.step(approval=self.converge_to_exposure()["review"])
+        self.converge()
+        exempt, = (a for a in self.cloud.collections[APP].values() if a["name"].startswith("MCP bypass"))
+        exempt["policies"] = []
+        result = self.step()
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn(exempt["id"], result["message"])
+
+    def test_bypass_refuses_an_administrator_app_on_the_exact_path(self):
+        self.global_app(HOST + "/s/example/mcp")
+        self.targets = {"id1": "bypass"}
+        approval = ""
+        for _ in range(20):
+            result = self.step(approval=approval)
+            approval = result.get("review", "")
+            self.assertFalse(result.get("exposure"))
+            if result["status"] == "blocked":
+                break
+        self.assertIn("exact native path", result["message"])
+
+    def bypass_ready(self):
+        broad = self.global_app()
+        self.targets = {"id1": "bypass"}
+        self.step(approval=self.converge_to_exposure()["review"])
+        self.converge()
+        exempt, = (a for a in self.cloud.collections[APP].values() if a["name"].startswith("MCP bypass"))
+        return broad, exempt
+
+    def test_owned_bypass_is_verified_after_the_broad_app_goes(self):
+        broad, exempt = self.bypass_ready()
+        del self.cloud.collections[APP][broad["id"]]
+        exempt["policies"] = []
+        result = self.step()
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn(exempt["id"], result["message"])
+
+    def test_bypass_policy_with_added_exclusions_blocks(self):
+        _, exempt = self.bypass_ready()
+        self.cloud.collections[POLICY][exempt["policies"][0]]["exclude"] = [{"everyone": {}}]
+        result = self.step()
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("require or exclude", result["message"])
+
+    def test_interrupted_bypass_create_is_adopted_after_a_review(self):
+        self.global_app()
+        self.targets = {"id1": "bypass"}
+        original = self.cloud.call
+
+        def interrupt(method, path, body=None):
+            result = original(method, path, body)
+            if method == "POST" and path == APP and body["name"].startswith("MCP bypass"):
+                raise plugin.Stop("retry", "Connection interrupted after application creation")
+            return result
+
+        with patch.object(self.cloud, "call", side_effect=interrupt):
+            approval = ""
+            for _ in range(20):
+                step = self.step(approval=approval)
+                approval = step.get("review", "")
+                if step["status"] == "retry":
+                    break
+            self.assertEqual(step["status"], "retry")
+        resumed = self.step()
+        self.assertEqual(resumed["status"], "review")
+        self.assertIn("interrupted create", resumed["message"])
+        self.assertEqual(resumed["exposure"], ["/s/example/mcp"])
+        self.step(approval=resumed["review"])
+        self.converge()
+        self.assertEqual(sum(a["name"].startswith("MCP bypass") for a in self.cloud.collections[APP].values()), 1)
+
+    def test_renamed_endpoint_moves_its_bypass_after_a_review(self):
+        _, exempt = self.bypass_ready()
+        self.registry["id1"] = {"path": "/s/renamed/mcp"}
+        moved = self.step()
+        self.assertEqual(moved["status"], "review")
+        self.assertIn("Move Access bypass application", moved["message"])
+        self.assertEqual(moved["exposure"], ["/s/renamed/mcp"])
+        self.step(approval=moved["review"])
+        self.converge()
+        self.assertEqual(plugin.addresses(self.cloud.collections[APP][exempt["id"]]), [HOST + "/s/renamed/mcp"])
+
+    def test_interrupted_bypass_move_can_still_be_retired(self):
+        _, exempt = self.bypass_ready()
+        self.registry["id1"] = {"path": "/s/renamed/mcp"}
+        moved = self.step()
+        original = self.cloud.call
+
+        def interrupt(method, path, body=None):
+            result = original(method, path, body)
+            if method == "PUT" and path.endswith(exempt["id"]):
+                raise plugin.Stop("retry", "Connection interrupted after the move")
+            return result
+
+        with patch.object(self.cloud, "call", side_effect=interrupt):
+            self.assertEqual(self.step(approval=moved["review"])["status"], "retry")
+        self.converge()
+        self.targets = {"id1": "bearer"}
+        retire = self.step()
+        self.assertEqual(retire["status"], "review", retire["message"])
+        self.step(approval=retire["review"])
+        self.assertNotIn(exempt["id"], self.cloud.collections[APP])
+
+    def test_retained_adopted_app_still_blocks_a_native_bearer_path(self):
+        admin = self.global_app(HOST + "/access/s/example/mcp")
+        self.targets = {"id1": "oauth"}
+        self.converge()
+        self.cloud.collections[APP][admin["id"]]["destinations"] = [{"type": "public", "uri": HOST}]
+        self.targets = {"id1": "bearer"}
+        approval = ""
+        for _ in range(10):
+            result = self.step(approval=approval)
+            approval = result.get("review", "")
+            if result["status"] in ("blocked", "ready"):
+                break
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("native bearer path", result["message"])
+
+    def test_bypass_without_a_covering_app_creates_nothing(self):
+        self.targets = {"id1": "bypass"}
+        ready = self.converge()
+        self.assertEqual([e["path"] for e in ready["endpoints"]], ["/s/example/mcp"])
+        self.assertEqual(self.cloud.collections[APP], {})
+
     def test_service_credential_and_one_time_output(self):
         self.config.update(newToken="batch", singleHeader="X-Machine-Credentials")
         approval = ""
@@ -425,7 +605,9 @@ class AccountDiscovery(unittest.TestCase):
             self.assertIn(CONFIG["tunnel"], result["choices"]["tunnel"])
             self.assertIn("DNS zones", result["message"])
         with patch.object(cloud, "listing", side_effect=plugin.Stop("blocked", "Check credential", http_status=401)):
-            self.assertEqual(self.discover(cloud, {})["status"], "blocked")
+            rejected = self.discover(cloud, {})
+            self.assertEqual(rejected["status"], "blocked")
+            self.assertIn("didn't accept this credential", rejected["message"])
 
     def test_an_account_outside_the_returned_list_has_no_dependent_options(self):
         result = self.discover(FakeCloud(), {"account": "c" * 32})
@@ -439,6 +621,15 @@ class AccountDiscovery(unittest.TestCase):
                                       ("*.example.test", "A"), ("private.example.test", "TXT")])}
         choices = self.discover(cloud, CONFIG)["choices"]
         self.assertEqual(set(choices["publicHostname"]), {HOST, "example.test"})
+        self.assertFalse(cloud.writes)
+
+    def test_origin_choices_come_from_the_selected_tunnel_routes(self):
+        cloud = FakeCloud()
+        cloud.config["config"]["ingress"].insert(0, {"hostname": "a.example.test", "service": "https://user:pw@secret:1"})
+        cloud.config["config"]["ingress"].insert(0, {"hostname": "b.example.test", "service": "http://other:9000/x"})
+        choices = self.discover(cloud, CONFIG)["choices"]
+        self.assertEqual(choices["origin"], {"http://other:9000": "http://other:9000"})
+        self.assertNotIn("origin", self.discover(cloud, {**CONFIG, "tunnel": "d" * 32})["choices"])
         self.assertFalse(cloud.writes)
 
     def test_management_auth_headers(self):

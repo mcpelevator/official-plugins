@@ -1,6 +1,6 @@
 namespace: org.mcpelevator
 name: cloudflare
-version: 0.3.1
+version: 0.4.0
 summary: Manage Cloudflare Tunnel and Access for selected MCP servers and groups.
 license: MIT
 support: https://github.com/mcpelevator/official-plugins/issues
@@ -22,11 +22,13 @@ manifest:
     title: Cloudflare Tunnel and Access
     interval: 60
     continuationVersion: 1
+    exposureReviewVersion: 1
     hostnameOptionsFrom: zone
     modes:
       bearer: Native bearer
       oauth: Managed OAuth
       both: Both
+      bypass: Native bearer outside Access
     oauth:
       version: 1
       label: Connect with Cloudflare
@@ -73,7 +75,8 @@ manifest:
     - key: origin
       kind: text
       label: Origin reachable by cloudflared
-      hint: For example, http://127.0.0.1:8080 or http://mcpelevator:8080.
+      dependsOn: tunnel
+      hint: Offered from the tunnel's existing routes. For example, http://mcpelevator:8080.
     - key: emails
       stage: policy
       kind: lines
@@ -83,9 +86,11 @@ manifest:
       stage: policy
       kind: lines
       label: Allowed OAuth client redirect URIs
-      hint: One exact URI per line. Include the callback used by each client.
+      hint: One exact URI per line. Used only by Managed OAuth endpoints.
+      default: https://claude.ai/api/mcp/auth_callback
     - key: serviceToken
       stage: policy
+      advanced: true
       kind: text
       label: Service token
       dependsOn: account
@@ -93,6 +98,7 @@ manifest:
         Auth.
     - key: newToken
       stage: policy
+      advanced: true
       kind: text
       label: Provision a service token
       dependsOn: account
@@ -100,13 +106,40 @@ manifest:
         issue a replacement. Save the one-time credentials.
     - key: revokeToken
       stage: policy
+      advanced: true
       kind: text
       label: Revoke a previously issued token ID
       dependsOn: account
       hint: Deselect it first. Revocation requires a separate review.
     - key: singleHeader
       stage: policy
+      advanced: true
       kind: text
       label: Single service-credential header (optional)
       hint: For example, X-Machine-Credentials. The client sends a JSON object as
         its value.
+  - id: open
+    point: ui.menu@1
+    menu: navigation
+    label: Cloudflare
+    open: status
+  - id: publish
+    point: ui.menu@1
+    menu: server.actions
+    label: Publish through Cloudflare
+    open: targets
+  - id: resync
+    point: ui.menu@1
+    menu: palette
+    label: Resynchronize Cloudflare
+    run: sync
+  - id: preview
+    point: ui.menu@1
+    menu: palette
+    label: Preview Cloudflare changes
+    run: preview
+  - id: console
+    point: ui.menu@1
+    menu: palette
+    label: Open Cloudflare Zero Trust
+    href: https://one.dash.cloudflare.com/
