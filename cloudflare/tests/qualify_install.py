@@ -439,6 +439,20 @@ def exercise(tmp_path, monkeypatch, bundle, cloud, auth):
                 ping(url.path, {"authorization": "Bearer " + cloud.credentials[ident]}, prefix)
                 assert client.post(url.path, headers=public, json={}).status_code == 401
             assert rpc(alias, oauth).status_code == 404
+            # Disconnecting removes all of it after one review, and the setup can be saved again.
+            digest = client.get("/api/settings/plugins").json()[0]["digest"]
+            assert client.delete(PACKAGE + "/mounted", params={"digest": digest}).status_code == 409
+            panel = command("teardown")
+            assert panel["status"] == "review" and any("Delete" in line for line in panel["preview"])
+            assert rpc(native, bearer).status_code == 404
+            command("approve", {"approval": panel["review"]})
+            deadline = time.monotonic() + 50
+            while client.get(CONTROL).json().get("revision") and time.monotonic() < deadline:
+                client.post(CONTROL + "/sync", json={})
+            assert "revision" not in client.get(CONTROL).json()
+            left = {path: list(rows) for path, rows in cloud.collections.items() if rows}
+            assert not left, left
+            assert [r.get("hostname") for r in cloud.config["config"]["ingress"]] == ["unrelated.example.test", None]
         original = bundle.read_bytes()
         bundle.write_bytes(original + b" ")
         assert client.post(native, headers={**public, **bearer}).status_code in (404, 409, 503)
