@@ -12,6 +12,8 @@ TUNNEL_PATH = f"{BASE}/cfd_tunnel/{TUNNEL}/configurations"
 APP = BASE + "/access/apps"
 POLICY = BASE + "/access/policies"
 TOKEN = BASE + "/access/service_tokens"
+SERVERS = BASE + "/access/ai-controls/mcp/servers"
+PORTALS = BASE + "/access/ai-controls/mcp/portals"
 DNS = "/zones/" + ZONE + "/dns_records"
 CONFIG = dict(
     account=ACCOUNT,
@@ -39,7 +41,8 @@ class FakeCloud:
                 ],
             },
         }
-        self.collections = {APP: {}, POLICY: {}, DNS: {}, TOKEN: {}}
+        self.collections = {APP: {}, POLICY: {}, DNS: {}, TOKEN: {}, SERVERS: {}, PORTALS: {}}
+        self.credentials = {}
         self.writes = []
 
     def listing(self, path, **params):
@@ -68,6 +71,18 @@ class FakeCloud:
                     **copy.deepcopy(body),
                 }
             return copy.deepcopy(self.config)
+        if path == "/zones/" + ZONE:
+            assert method == "GET"
+            return {"id": ZONE, "name": "example.test"}
+        if method == "POST" and path in (SERVERS, PORTALS):
+            assert body["id"] not in self.collections[path]
+            row = copy.deepcopy(body)
+            if path == SERVERS:
+                self.credentials[row["id"]] = row.pop("auth_credentials")
+                # The route is still closed when an entry is created, so nothing is synced yet.
+                row["status"] = "waiting"
+            self.collections[path][row["id"]] = row
+            return copy.deepcopy(row)
         if method == "POST":
             ident = str(uuid.uuid4())
             row = {"id": ident, **copy.deepcopy(body)}
@@ -86,6 +101,10 @@ class FakeCloud:
             return {"id": ident}
         if method == "PATCH":
             self.collections[coll][ident].update(body)
-        if method == "PUT":
-            self.collections[coll][ident] = copy.deepcopy(body)
+        if method == "PUT" and coll == SERVERS:
+            assert set(body) == {"auth_credentials"}
+            self.credentials[ident] = body["auth_credentials"]
+        elif method == "PUT":
+            keep = {"id": ident} if coll == PORTALS else {}
+            self.collections[coll][ident] = {**keep, **copy.deepcopy(body)}
         return copy.deepcopy(self.collections[coll][ident])
