@@ -7,7 +7,7 @@ This standalone plugin publishes selected MCP endpoints through one existing rem
 1. Open **Settings → Plugins → Install from GitHub**, enter `mcpelevator/official-plugins`, choose **Find plugins**, and select **org.mcpelevator/cloudflare**. [Install manifest](plugin.yml)
 2. Stage the plugin, compare its digest and six requested grants, and review that its worker runs with the gateway OS identity. For offline use, run `./pack cloudflare` from the repository root and mount `dist/cloudflare/plugin.mcpe.json` read-only as `<MCPE_DATA_DIR>/plugins/org.mcpelevator/cloudflare.json`.
 3. Choose **Approve and enable**, then **Manage integration**. Use loopback or a separate management origin throughout setup.
-4. In **Setup**, paste a scoped API token. It connects as soon as you leave the field. For a legacy Global API key, enter `email:key` in the same field. To sign in with your own Cloudflare OAuth client instead, open **Or sign in with an OAuth client**. Choices load by themselves, and a list with one entry is selected for you: the account, its zone, its tunnel, the Access team domain and the origin already routed by that tunnel. The public hostname defaults to `mcp.` and the zone name. In separate containers the origin is usually the gateway's container DNS name.
+4. In **Setup**, choose **Connect with Cloudflare**, sign in, pick the account and approve. To use a scoped API token, a legacy Global API key (`email:key`) or your own OAuth client instead, open **Other ways to connect**. Choices load by themselves, and a list with one entry is selected for you: the account, its zone, its tunnel, the Access team domain and the origin already routed by that tunnel. The public hostname defaults to `mcp.` and the zone name. In separate containers the origin is usually the gateway's container DNS name.
 5. Under **Who can sign in**, enter permitted emails, one per line. The redirect URI list starts with Claude's callback. Add each other client's exact callback URI. The plugin disables unrestricted localhost and loopback redirects. Configure an existing identity provider and run the tunnel connector before publishing.
 6. Under **What to publish**, choose a mode for each server or group, or use **Publish through Cloudflare** in a server's **More** menu. Choose **Publish**. Plugin-created resources need no approval. Adopting an existing resource stops on a review that shows the resource ID and the managed fields that would change. For example, changing the OAuth redirect list displays the number of URIs removed and added. Identity selectors, callback values, credential headers and previous origin details stay redacted. Approve only after checking them. The worker checkpoints each create before dispatch, then reads the result back on a later pass. Once **Status** shows **Ready**, copy a recipe.
 
@@ -35,9 +35,21 @@ Use a gateway with support for controller draft discovery and dependent fields. 
 
 ## Connect a Cloudflare account with OAuth
 
-1. Open **Manage integration**, then **Or sign in with an OAuth client**, on the management dashboard. Copy the displayed callback URL, for example `https://admin.example.com/settings/plugin-oauth`. The callback uses the management origin. The public MCP hostname serves only published MCP endpoints.
-2. In the Cloudflare dashboard, open **Manage Account → OAuth clients → Create client**. Register the exact callback URL, response type **Code**, grant types **Authorization Code** and **Refresh Token**, and token endpoint authentication **None** (PKCE). A private client works for members of its owning account. A publisher offering a client to other accounts must meet Cloudflare's public-client verification requirements and register each supported callback. This distribution ships without a publisher-owned client ID.
-3. Register the scopes shown below. In the plugin, enter the **OAuth client ID**, select the optional permissions needed, then choose **Connect with Cloudflare**. Cloudflare prompts you to select the intended account and consent. Return in the same browser tab. The gateway exchanges the code and refreshes the management credential automatically.
+**Connect with Cloudflare** uses mcpelevator's own OAuth client, so there's nothing to register. Open the dashboard over HTTPS, on localhost, or at a private network address such as `http://192.168.1.5:9090`.
+
+1. Cloudflare asks you to choose an account and approve the permissions below. If you decline an optional one, the feature that needs it won't work.
+2. Cloudflare returns you to `https://mcpelevator.app/connect/cloudflare/`, which shows your gateway's address. Continue only if it's your gateway and you started the connection yourself. If someone sent you a link, close the page, because continuing would give their gateway access to your account.
+3. Choose **Continue to this gateway**. Your gateway finishes the connection and keeps the credential.
+
+The answer travels in the part of the URL that browsers don't send to servers, so mcpelevator.app never receives it. The code only works with a key that stays on your gateway.
+
+This version needs a gateway release after 2.3.0. Older gateways refuse to install it.
+
+### Use your own OAuth client
+
+1. Open **Manage integration**, then **Other ways to connect**, on the management dashboard. Copy the displayed callback URL, for example `https://admin.example.com/settings/plugin-oauth`. The callback uses the management origin. The public MCP hostname serves only published MCP endpoints.
+2. In the Cloudflare dashboard, open **Manage Account → OAuth clients → Create client**. Register the exact callback URL, response type **Code**, grant types **Authorization Code** and **Refresh Token**, and token endpoint authentication **None** (PKCE). A private client works for members of its owning account.
+3. Register the scopes shown below. In the plugin, enter the **OAuth client ID**, select the optional permissions needed, then choose **Connect with your client**. Cloudflare prompts you to select the intended account and consent. Return in the same browser tab. The gateway exchanges the code and refreshes the management credential automatically.
 4. Check that **Setup** lists the selected tunnel. An existing tunnel or Access application still requires separate adoption approval.
 
 | OAuth scope | Use |
@@ -126,8 +138,6 @@ A [Cloudflare MCP server portal](https://developers.cloudflare.com/cloudflare-on
 5. Give clients `https://portal.example.com/mcp`. A selected service token works there too.
 
 When a server's tools change, the plugin syncs them again within a minute or so of the gateway seeing the new list. The gateway sees it when the server starts, so restart a server that changes its tools while running. If a sync fails, the plugin waits longer between attempts, up to an hour, because each one wakes an idle server. To retry right away, choose **Sync capabilities** in Cloudflare under **Zero Trust → Access controls → MCP Portals → MCP servers**.
-
-This version of the plugin needs a gateway that supports controller follow-ups, which means a release after 2.2.7. Older gateways refuse to install it.
 
 - **The gateway sees one caller.** Cloudflare stores the mcpelevator token and sends it with every portal request, so mcpelevator can't tell portal users apart. Use Cloudflare's portal logs for that. Don't put the built-in mcpelevator server, or a group that contains it, in portal mode. The gateway refuses an ordinary access token there, and a control token would give every portal user its owner's rights.
 - **The token still opens the native path.** Anyone holding it can call `/s/example/mcp` directly and skip the portal's sign-in. To rotate it, paste a new one, publish, then delete the old one in mcpelevator.

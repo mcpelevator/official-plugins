@@ -36,9 +36,7 @@ def test_dashboard_account_consent(tmp_path, monkeypatch, built_in):
     bundle = pack_for_host(tmp_path)
     (folder / "cloudflare.json").write_bytes(bundle)
     profile = json.loads(bundle)["contributes"][0]["oauth"]
-    client_profile = profile.get("client")
-    if built_in and not client_profile:
-        pytest.skip("The package ships no OAuth client yet")
+    client_profile = profile["client"]
 
     def exchange(req):
         assert str(req.url) == profile["token"]
@@ -86,17 +84,16 @@ def test_dashboard_account_consent(tmp_path, monkeypatch, built_in):
 
                     page.route(profile["authorize"] + "**", consent)
                     # The published page itself, straight from the gateway checkout.
-                    if client_profile:
-                        page.route(client_profile["redirect"] + "**", lambda route: route.fulfill(
-                            path=RELAY / (urlsplit(route.request.url).path.rpartition("/")[2] or "index.html")))
+                    page.route(client_profile["redirect"] + "**", lambda route: route.fulfill(
+                        path=RELAY / (urlsplit(route.request.url).path.rpartition("/")[2] or "index.html")))
                     page.goto(origin + "/settings?tab=plugins")
                     page.get_by_role("button", name="Manage integration").click()
                     if built_in:
                         page.get_by_role("button", name="Connect with Cloudflare").click()
                     else:
-                        page.get_by_text("Other ways to connect" if client_profile else "Or sign in with an OAuth client").click()
+                        page.get_by_text("Other ways to connect").click()
                         page.get_by_label("OAuth client ID").fill("browser-client")
-                        page.get_by_role("button", name="Connect with your client" if client_profile else "Connect with Cloudflare").click()
+                        page.get_by_role("button", name="Connect with your client").click()
                     page.get_by_text("Approve test account").click()
                     if built_in:
                         page.get_by_text(origin, exact=True).wait_for()
