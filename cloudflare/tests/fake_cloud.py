@@ -43,6 +43,8 @@ class FakeCloud:
         }
         self.collections = {APP: {}, POLICY: {}, DNS: {}, TOKEN: {}, SERVERS: {}, PORTALS: {}}
         self.credentials = {}
+        self.synced = []
+        self.sync_status = lambda row: "ready"
         self.writes = []
 
     def listing(self, path, **params):
@@ -58,7 +60,7 @@ class FakeCloud:
             rows = [r for r in rows if r["name"] == params["name"]]
         return copy.deepcopy(list(rows))
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, timeout=8):
         if method != "GET":
             self.writes.append((method, path))
         if path == BASE + "/access/organizations":
@@ -83,6 +85,12 @@ class FakeCloud:
                 row["status"] = "waiting"
             self.collections[path][row["id"]] = row
             return copy.deepcopy(row)
+        if method == "POST" and path.startswith(SERVERS + "/") and path.endswith("/sync"):
+            ident = path.split("/")[-2]
+            self.synced.append(ident)
+            row = self.collections[SERVERS][ident]
+            row["status"] = self.sync_status(row)
+            return {"status": row["status"]}
         if method == "POST":
             ident = str(uuid.uuid4())
             row = {"id": ident, **copy.deepcopy(body)}

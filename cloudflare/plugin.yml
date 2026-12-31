@@ -23,6 +23,7 @@ manifest:
     interval: 60
     continuationVersion: 1
     exposureReviewVersion: 1
+    followUpVersion: 1
     hostnameOptionsFrom: zone
     modes:
       bearer: Native bearer

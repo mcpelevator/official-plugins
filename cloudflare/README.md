@@ -122,10 +122,12 @@ A [Cloudflare MCP server portal](https://developers.cloudflare.com/cloudflare-on
 1. Create a mcpelevator access token. Scope it to the server or group if you publish one, or to `all` if you publish several.
 2. Under **Who can sign in**, fill in the permitted emails and redirect URIs. Then open **More options** and enter the **MCP portal hostname** and the **mcpelevator token for the MCP portal**. The portal needs its own hostname in the selected zone, for example `portal.example.com`. The public MCP hostname can't be reused, because the portal connects to the gateway through it.
 3. Set each server or group to **MCP portal** and choose **Publish**. The plugin registers each endpoint as an MCP server, creates the portal, creates an Access application for the portal and for each server, and adds the DNS record last.
-4. When **Status** shows **Ready**, it lists the servers whose tools Cloudflare hasn't loaded. In Cloudflare, open **Zero Trust → Access controls → MCP Portals → MCP servers** and choose **Sync capabilities** for each one.
+4. Once the endpoints are open, the plugin has Cloudflare load each server's tools. **Status** names any server that isn't loaded yet.
 5. Give clients `https://portal.example.com/mcp`. A selected service token works there too.
 
-Step 4 is manual because the gateway opens a route only after a synchronization finishes, and Cloudflare needs that route open to read the tools. Sync again whenever a server's tools change. Cloudflare documents automatic refresh only for servers that use OAuth dynamic registration, and these use a bearer token.
+When a server's tools change, the plugin syncs them again within a minute or so of the gateway seeing the new list. The gateway sees it when the server starts, so restart a server that changes its tools while running. If a sync fails, the plugin waits longer between attempts, up to an hour, because each one wakes an idle server. To retry right away, choose **Sync capabilities** in Cloudflare under **Zero Trust → Access controls → MCP Portals → MCP servers**.
+
+This version of the plugin needs a gateway that supports controller follow-ups, which means a release after 2.2.7. Older gateways refuse to install it.
 
 - **The gateway sees one caller.** Cloudflare stores the mcpelevator token and sends it with every portal request, so mcpelevator can't tell portal users apart. Use Cloudflare's portal logs for that. Don't put the built-in mcpelevator server, or a group that contains it, in portal mode. The gateway refuses an ordinary access token there, and a control token would give every portal user its owner's rights.
 - **The token still opens the native path.** Anyone holding it can call `/s/example/mcp` directly and skip the portal's sign-in. To rotate it, paste a new one, publish, then delete the old one in mcpelevator.

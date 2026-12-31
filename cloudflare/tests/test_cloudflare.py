@@ -415,7 +415,7 @@ class Reconciliation(unittest.TestCase):
             {("/s/example/mcp", "bearer"), ("/g/lab/mcp", "bearer")},
         )
         self.assertEqual(ready["recipes"], {"MCP portal OAuth": plugin.recipe(f"https://{PORTAL}/mcp")})
-        self.assertIn("hasn't loaded tools for example, group-lab.", ready["message"])
+        self.assertIn("hasn't loaded tools for example, group-lab yet.", ready["message"])
         self.assertEqual(self.cloud.credentials, {"example": PORTAL_TOKEN, "group-lab": PORTAL_TOKEN})
         self.assertNotIn(PORTAL_TOKEN, json.dumps([ready, self.state]))
         portal, = self.cloud.collections[PORTALS].values()
@@ -434,15 +434,69 @@ class Reconciliation(unittest.TestCase):
         self.assertEqual(self.cloud.writes[-1], ("POST", DNS))
         records = {r["name"]: r["content"] for r in self.cloud.collections[DNS].values()}
         self.assertEqual(records[PORTAL], "gateway.agents.cloudflare.com")
-        for server in self.cloud.collections[SERVERS].values():
-            server["status"] = "ready"
+        self.assertTrue(ready["followUp"])
+        self.step("published")
+        self.assertEqual(sorted(self.cloud.synced), ["example", "group-lab"])
         # Real responses expand policy links into objects.
         for app in self.cloud.collections[APP].values():
             app["policies"] = [{"id": p, "precedence": 1} for p in app["policies"]]
         writes = len(self.cloud.writes)
-        self.assertNotIn("hasn't loaded", self.step()["message"])
+        settled = self.step()
+        self.assertNotIn("hasn't loaded", settled["message"])
+        self.assertFalse(settled["followUp"])
         self.assertEqual(self.step("preview")["status"], "ready")
         self.assertEqual(len(self.cloud.writes), writes)
+
+    def test_changed_tools_are_synced_once(self):
+        self.portal_mode("id1")
+        self.registry["id1"]["tools"] = "one"
+        self.converge()
+        self.step("published")
+        self.assertFalse(self.step("preview")["followUp"])
+        self.registry["id1"]["tools"] = ""  # Unknown while the server restarts.
+        self.assertFalse(self.step("preview")["followUp"])
+        self.registry["id1"]["tools"] = "two"
+        self.assertTrue(self.step("preview")["followUp"])
+        self.step("published")
+        self.assertFalse(self.step("preview")["followUp"])
+        self.assertEqual(self.cloud.synced, ["example", "example"])
+
+    def test_failed_tool_syncs_back_off_and_recover(self):
+        self.portal_mode()
+        self.converge()
+        self.cloud.sync_status = lambda row: "error" if row["id"] == "example" else "ready"
+        now = plugin.time.time()
+        with patch.object(plugin.time, "time", side_effect=lambda: now):
+            outcome = self.step("published")
+            self.assertEqual(outcome["status"], "ready")
+            # One broken server doesn't hold up the others.
+            self.assertEqual(self.cloud.collections[SERVERS]["group-lab"]["status"], "ready")
+            waiting = self.step("preview")
+            self.assertIn("hasn't loaded tools for example yet", waiting["message"])
+            self.assertFalse(waiting["followUp"])
+            for _ in range(8):
+                now += 3601
+                self.assertTrue(self.step("preview")["followUp"])
+                self.step("published")
+            self.assertLessEqual(self.state["toolSync"]["example"]["retry"], now + 3600)
+            self.cloud.sync_status = lambda row: "ready"
+            now += 3601
+            self.step("published")
+            self.assertNotIn("hasn't loaded", self.step("preview")["message"])
+
+    def test_interrupted_or_slow_tool_sync_keeps_its_progress(self):
+        self.portal_mode()
+        self.converge()
+
+        def unreachable(row):
+            raise plugin.Stop("retry", "Timed out")
+
+        self.cloud.sync_status = unreachable
+        with patch.object(plugin.time, "monotonic", side_effect=[0, 0, 9]):
+            self.assertEqual(self.step("published")["status"], "ready")
+        self.assertEqual(len(self.cloud.synced), 1)
+        self.assertEqual(self.state["toolSync"][self.cloud.synced[0]]["failures"], 1)
+        self.assertTrue(self.step("preview")["followUp"])
 
     def test_portal_token_rotation_updates_the_stored_credential(self):
         self.portal_mode("id1")
@@ -512,6 +566,44 @@ class Reconciliation(unittest.TestCase):
         portal, = self.cloud.collections[PORTALS].values()
         self.assertEqual([s["server_id"] for s in portal["servers"]], ["my-new"])
         self.assertEqual(len(self.cloud.collections[APP]), 2)
+
+    def test_rename_that_keeps_the_server_id_still_moves_the_url(self):
+        self.portal_mode("id1")
+        self.converge()
+        self.registry["id1"]["path"] = "/s/Example/mcp"
+        self.converge()
+        server, = self.cloud.collections[SERVERS].values()
+        self.assertEqual((server["id"], server["hostname"]), ("example", f"https://{HOST}/s/Example/mcp"))
+        self.assertEqual(len(self.cloud.collections[APP]), 2)
+
+    def test_adopted_server_is_kept_but_its_created_application_is_retired(self):
+        self.portal_mode("id1")
+        self.cloud.collections[SERVERS]["example"] = {
+            "id": "example", "name": "theirs", "hostname": f"https://{HOST}/s/example/mcp", "auth_type": "bearer"}
+        self.converge()
+        self.targets = {}
+        self.converge()
+        self.assertEqual(set(self.cloud.collections[SERVERS]), {"example"})
+        self.assertFalse(self.cloud.collections[APP])
+        # Nothing unmanaged holds the sign-in policy, so it can still be changed.
+        self.targets = {"id1": "oauth"}
+        self.config["emails"] = "other@example.test"
+        self.converge()
+
+    def test_new_portal_hostname_after_the_old_portal_was_kept(self):
+        self.portal_mode("id1")
+        self.converge()
+        old, = self.cloud.collections[PORTALS].values()
+        old["servers"].append({"server_id": "outside", "on_behalf": True})
+        self.targets = {}
+        self.converge()
+        self.portal_mode("id1")
+        self.config["portalHost"] = "new.example.test"
+        self.converge()
+        hosts = sorted(p["hostname"] for p in self.cloud.collections[PORTALS].values())
+        self.assertEqual(hosts, ["new.example.test", PORTAL])
+        guarded = {plugin.addresses(a)[0] for a in self.cloud.collections[APP].values()}
+        self.assertEqual(guarded, {PORTAL, "new.example.test", "mcp-server:example"})
 
     def test_server_attached_to_another_portal_is_kept(self):
         self.portal_mode("id1")

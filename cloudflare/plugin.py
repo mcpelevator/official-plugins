@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import secrets
+import time
 from datetime import UTC, datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -56,7 +57,7 @@ class Cloudflare:
             self.headers = {"Authorization": "Bearer " + token}
         self.transport = build_opener(NoRedirect())
 
-    def page(self, method, path, body=None):
+    def page(self, method, path, body=None, timeout=8):
         request = Request(
             API + path,
             method=method,
@@ -67,7 +68,7 @@ class Cloudflare:
             data=None if body is None else json.dumps(body).encode(),
         )
         try:
-            with self.transport.open(request, timeout=8) as response:
+            with self.transport.open(request, timeout=timeout) as response:
                 # Portal inventories embed every synced tool definition.
                 raw = response.read(16_777_217)
                 check(
@@ -92,8 +93,8 @@ class Cloudflare:
         check(envelope.get("success") is True, "Cloudflare declined the request.")
         return envelope
 
-    def call(self, method, path, body=None):
-        return self.page(method, path, body)["result"]
+    def call(self, method, path, body=None, timeout=8):
+        return self.page(method, path, body, timeout)["result"]
 
     def listing(self, path, **params):
         rows = []
@@ -1005,7 +1006,11 @@ class Manager:
         stale = {}
         for key, saved in self.ownership.items():
             kind, _, target = key.partition(":")
-            if kind == "mcpserver" and wanted.get(target) != saved["id"]:
+            # A renamed slug can keep its server ID, and Cloudflare can't change a server's URL.
+            if kind == "mcpserver" and (
+                wanted.get(target) != saved["id"]
+                or saved["url"] != "https://" + self.host + self.registry[target]["path"]
+            ):
                 stale[target] = saved
         own = self.ownership.get("portal")
         portal = next((p for p in self.portals if own and p["id"] == own["id"]), None)
@@ -1030,19 +1035,22 @@ class Manager:
             # Either already deleted, or kept because it serves servers added in Cloudflare.
             del self.ownership["portal"]
         app = self.ownership.get("portalapp")
-        if app and not wanted and not any(p["hostname"] == app["url"] for p in self.portals):
-            step = self.retire("portalapp")
-            if step:
-                return step
+        if app and not wanted:
+            if not any(p["hostname"] == app["url"] for p in self.portals):
+                step = self.retire("portalapp")
+                if step:
+                    return step
+            # A kept portal keeps its sign-in, and a new hostname gets an application of its own.
             self.ownership.pop("portalapp", None)
         for target, saved in stale.items():
             ident, app_key = saved["id"], "mcpapp:" + target
             attached = any(s["server_id"] == ident for p in self.portals for s in p.get("servers") or [])
+            # The plugin can have created the application of a server it adopted.
+            if app_key in self.ownership and not attached:
+                step = self.retire(app_key)
+                if step:
+                    return step
             if saved.get("created") and not attached:
-                if app_key in self.ownership:
-                    step = self.retire(app_key)
-                    if step:
-                        return step
                 server = next((s for s in self.mcp_servers if s["id"] == ident), None)
                 if server:
                     review = self.review(
@@ -1053,6 +1061,7 @@ class Manager:
                     if review:
                         return review
                     self.api.call("DELETE", self.portal_api + "/servers/" + ident)
+                    self.state.get("toolSync", {}).pop(ident, None)
                     self.ownership.pop(app_key, None)
                     del self.ownership["mcpserver:" + target]
                     return self.result("progress", "Deleted the MCP server entry.")
@@ -1078,7 +1087,7 @@ class Manager:
                 return prepared
             self.api.call("POST", path, body)
             self.creates.pop(key, None)
-            self.ownership[key] = {"id": ident, "created": True, "proof": proof}
+            self.ownership[key] = {"id": ident, "created": True, "url": url, "proof": proof}
             return self.result("progress", f"Registered MCP server {ident}.")
         check(
             current["hostname"].rstrip("/") == url and current["auth_type"] == "bearer",
@@ -1094,7 +1103,7 @@ class Manager:
             )
             if review:
                 return review
-            self.ownership[key] = {"id": ident, "created": key in self.creates}
+            self.ownership[key] = {"id": ident, "created": key in self.creates, "url": url}
             self.creates.pop(key, None)
             return self.result("progress", "MCP server adopted.")
         if saved.get("proof") != proof:
@@ -1219,6 +1228,43 @@ class Manager:
             check(len(desired) <= 120, "Cloudflare allows 120 servers in one MCP portal.")
             return self.update_portal(current, desired, f"Update the servers attached to MCP portal {current['id']}.")
         return None
+
+    def unsynced(self, wanted):
+        """Portal servers whose tools Cloudflare hasn't loaded, or that changed since."""
+        states = {s["id"]: s.get("status") for s in self.mcp_servers}
+        due = []
+        for target, ident in wanted.items():
+            tools = self.registry[target].get("tools", "")
+            saved = self.state.get("toolSync", {}).get(ident, {})
+            current = states.get(ident) == "ready" and (not tools or saved.get("tools") == tools)
+            if ident in states and not current and time.time() >= saved.get("retry", 0):
+                due.append((ident, tools))
+        return due
+
+    def sync_tools(self):
+        """Runs while the routes are open. Failures only delay the next attempt."""
+        started = time.monotonic()
+        wanted = {t: portal_server_id(self.registry[t]["path"]) for t, mode in self.targets.items() if mode == "portal"}
+        servers = f"/accounts/{checked_id(self.config.get('account'))}/access/ai-controls/mcp/servers"
+        self.mcp_servers = self.api.listing(servers)
+        due = self.unsynced(wanted)
+        synced = {k: v for k, v in self.state.get("toolSync", {}).items() if k in wanted.values()}
+        self.state["toolSync"] = synced
+        for ident, tools in due:
+            # The gateway allows 30 seconds. The rest go in the next follow-up.
+            if time.monotonic() - started > 8:
+                break
+            try:
+                done = self.api.call("POST", f"{servers}/{ident}/sync", timeout=15).get("status") == "ready"
+            except Stop:
+                done = False
+            if done:
+                synced[ident] = {"tools": tools}
+            else:
+                failures = synced.get(ident, {}).get("failures", 0) + 1
+                # Every attempt wakes an idle server, so back off to an hour.
+                synced[ident] = {"failures": failures, "retry": time.time() + min(3600, 60 * 2 ** min(failures, 6))}
+        return self.result("ready", "Tool sync finished.")
 
     def publish_portal(self, wanted, policy_ids, redirects):
         for target, ident in wanted.items():
@@ -1416,25 +1462,28 @@ class Manager:
         if step:
             return step
         message = f"Verified {len(endpoints)} endpoints on {self.host}."
+        follow_up = False
         if wanted:
             portal = f"https://{self.portal_host}/mcp"
             recipes["MCP portal OAuth"] = recipe(portal)
             if token:
                 recipes["MCP portal Service Auth"] = recipe(portal, pair)
-            # Cloudflare reads tools through the route this result opens, so it can't sync any earlier.
-            ours = set(wanted.values())
-            unsynced = sorted(s["id"] for s in self.mcp_servers if s["id"] in ours and s.get("status") != "ready")
-            if unsynced:
+            # Cloudflare reads tools through the routes this result opens, so ask to be called again.
+            follow_up = bool(self.unsynced(wanted))
+            states = {s["id"]: s.get("status") for s in self.mcp_servers}
+            missing = sorted(ident for ident in wanted.values() if states.get(ident) != "ready")
+            if missing:
                 message += (
-                    " Cloudflare hasn't loaded tools for " + ", ".join(unsynced[:10])
-                    + (f" and {len(unsynced) - 10} more" if len(unsynced) > 10 else "")
-                    + ". In Cloudflare, open MCP Portals, then MCP servers, and choose Sync capabilities for each."
+                    " Cloudflare hasn't loaded tools for " + ", ".join(missing[:10])
+                    + (f" and {len(missing) - 10} more" if len(missing) > 10 else "")
+                    + " yet. The plugin keeps retrying. If this stays, check that the server runs."
                 )
         return self.result(
             "ready",
             message,
             endpoints=endpoints,
             recipes=recipes,
+            followUp=follow_up,
         )
 
 
@@ -1454,6 +1503,8 @@ def reconcile(
             continuation,
             credentials.get("portalToken", ""),
         )
+        if action == "published":
+            return manager.sync_tools()
         result = manager.reconcile()
         if action == "preview" or result["status"] == "review":
             planned = manager.changes.copy()

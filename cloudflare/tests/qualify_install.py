@@ -416,7 +416,17 @@ def exercise(tmp_path, monkeypatch, bundle, cloud, auth):
                 if status["status"] in ("ready", "blocked", "retry"):
                     break
             assert status["status"] == "ready", status["message"]
-            assert "hasn't loaded tools for example, group-lab" in status["message"]
+            # The follow-up ran after the routes opened.
+            assert sorted(cloud.synced) == ["example", "group-lab"]
+            assert "hasn't loaded" not in command("sync")["message"]
+            # A tool change the gateway has seen is synced on the next check.
+            client.patch("/api/servers/" + server["id"], json={
+                "tool_overrides": {"ping": {"description": "Changed"}}}).raise_for_status()
+            deadline = time.monotonic() + 50
+            while len(cloud.synced) < 4 and time.monotonic() < deadline:
+                time.sleep(0.5)
+                assert command("sync")["status"] == "ready"
+            assert sorted(cloud.synced) == ["example", "example", "group-lab", "group-lab"]
             assert token not in json.dumps(status)
             # Call each registered URL as the portal does: its hostname and its stored credential.
             for ident, prefix in (("example", ""), ("group-lab", "example_")):
