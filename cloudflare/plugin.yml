@@ -1,6 +1,6 @@
 namespace: org.mcpelevator
 name: cloudflare
-version: 0.4.0
+version: 0.5.0
 summary: Manage Cloudflare Tunnel and Access for selected MCP servers and groups.
 license: MIT
 support: https://github.com/mcpelevator/official-plugins/issues
@@ -23,12 +23,14 @@ manifest:
     interval: 60
     continuationVersion: 1
     exposureReviewVersion: 1
+    followUpVersion: 1
     hostnameOptionsFrom: zone
     modes:
       bearer: Native bearer
       oauth: Managed OAuth
       both: Both
       bypass: Native bearer outside Access
+      portal: MCP portal
     oauth:
       version: 1
       label: Connect with Cloudflare
@@ -49,6 +51,7 @@ manifest:
       - dns.write
       - access-service-token.read
       - access-service-token.write
+      - mcp-portals.write
     fields:
     - key: apiToken
       kind: secret
@@ -88,6 +91,20 @@ manifest:
       label: Allowed OAuth client redirect URIs
       hint: One exact URI per line. Used only by Managed OAuth endpoints.
       default: https://claude.ai/api/mcp/auth_callback
+    - key: portalHost
+      stage: policy
+      advanced: true
+      kind: text
+      label: MCP portal hostname
+      hint: Used only by MCP portal endpoints. A subdomain of the selected zone other than the public MCP
+        hostname, for example portal.example.com.
+    - key: portalToken
+      stage: policy
+      advanced: true
+      kind: secret
+      label: mcpelevator token for the MCP portal
+      hint: Used only by MCP portal endpoints. Cloudflare stores it and sends it with every portal request.
+        Scope it to the server or group when you publish one, or to all when you publish several.
     - key: serviceToken
       stage: policy
       advanced: true

@@ -19,7 +19,7 @@ from app.main import create_app
 from app.plugins import worker
 from conftest import LOOPBACK, mint_token
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fake_cloud import CONFIG, HOST, FakeCloud
+from fake_cloud import CONFIG, HOST, SERVERS, FakeCloud
 from fastapi.testclient import TestClient
 from test_groups import _INIT_PARAMS
 
@@ -402,6 +402,43 @@ def exercise(tmp_path, monkeypatch, bundle, cloud, auth):
             client.put(CONTROL, json=settings).raise_for_status()
             restored = client.post(CONTROL + "/sync", json={}).raise_for_status().json()
             assert restored["status"] == "ready" and not restored["oauthConnected"]
+        if auth == "api-token":
+            token = mint_token("all")
+            settings["revision"] = client.get(CONTROL).json()["revision"]
+            settings["config"] = {**settings["config"], "portalHost": "portal.example.test"}
+            settings["targets"] = {server["id"]: "portal", group: "portal"}
+            settings["credentials"] = {"portalToken": token}
+            client.put(CONTROL, json=settings).raise_for_status()
+            status = {}
+            for _ in range(50):
+                action = "approve" if status.get("review") else "sync"
+                status = command(action, {"approval": status["review"]} if status.get("review") else {})
+                if status["status"] in ("ready", "blocked", "retry"):
+                    break
+            assert status["status"] == "ready", status["message"]
+            # The follow-up ran after the routes opened.
+            assert sorted(cloud.synced) == ["example", "group-lab"]
+            assert "hasn't loaded" not in command("sync")["message"]
+            # A tool change the gateway has seen is synced on the next check.
+            client.patch("/api/servers/" + server["id"], json={
+                "tool_overrides": {"ping": {"description": "Changed"}}}).raise_for_status()
+            deadline = time.monotonic() + 50
+            while len(cloud.synced) < 4 and time.monotonic() < deadline:
+                time.sleep(0.5)
+                assert command("sync")["status"] == "ready"
+            assert sorted(cloud.synced) == ["example", "example", "group-lab", "group-lab"]
+            assert token not in json.dumps(status)
+            # Call each registered URL as the portal does: its hostname and its stored credential.
+            for ident, prefix in (("example", ""), ("group-lab", "example_")):
+                entry = cloud.collections[SERVERS][ident]
+                url = urlsplit(entry["hostname"])
+                assert url.netloc == HOST
+                deadline = time.monotonic() + 50
+                while not client.app.state.supervisor.endpoint("example") and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                ping(url.path, {"authorization": "Bearer " + cloud.credentials[ident]}, prefix)
+                assert client.post(url.path, headers=public, json={}).status_code == 401
+            assert rpc(alias, oauth).status_code == 404
         original = bundle.read_bytes()
         bundle.write_bytes(original + b" ")
         assert client.post(native, headers={**public, **bearer}).status_code in (404, 409, 503)

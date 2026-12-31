@@ -51,6 +51,7 @@ Use a gateway with support for controller draft discovery and dependent fields. 
 | `offline_access` | Keep reconciling after the administrator closes the browser |
 | `dns.write` (optional) | Create a missing record or repair a plugin-owned record |
 | `access-service-token.read` or `access-service-token.write` (optional) | Select existing service tokens or manage plugin-created service tokens |
+| `mcp-portals.write` (optional) | Manage the MCP portal and its servers. Portal mode also needs `dns.write` to create the portal's DNS record |
 
 For a scoped API token, include Account Settings Read and Zone Read for the intended accounts and zones. Access: Organizations Read and Access: Service Tokens Read enable the corresponding pickers. A Global API key uses the owner's permissions. [Account API](https://developers.cloudflare.com/api/resources/accounts/methods/list/) · [Zone API](https://developers.cloudflare.com/api/resources/zones/methods/list/) · [Access organization API](https://developers.cloudflare.com/api/resources/zero_trust/subresources/organizations/methods/list/)
 
@@ -75,6 +76,7 @@ For the static credential option, use a scoped API token restricted to the selec
 | Create a missing CNAME or repair a plugin-created record | Selected zone DNS Write |
 | Select a pre-existing service token | Account Access Service Tokens Read |
 | Issue or revoke a plugin-created service token | Account Access Service Tokens Write |
+| Publish through an MCP portal | Account MCP Portals Write, selected zone Zone Read and DNS Write |
 
 A token with read-only DNS access works when the correct proxied CNAME already exists. The integration uses the supplied zone ID. It does not need permission to list all zones or modify identity providers. Optional token discovery gracefully omits its selector when the API lacks service-token read access. [Tunnel configuration](https://developers.cloudflare.com/api/resources/zero_trust/subresources/tunnels/subresources/cloudflared/subresources/configurations/methods/update/) · [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) · [Service credentials](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/)
 
@@ -87,6 +89,7 @@ A token with read-only DNS access works when the correct proxied CNAME already e
 | Managed OAuth | Closed | `/access/s/example/mcp` |
 | Both | `/s/example/mcp` | `/access/s/example/mcp` |
 | Native bearer outside Access | `/s/example/mcp`, exempt from broader Access apps | Closed |
+| MCP portal | `/s/example/mcp`, for the portal's own connection | Closed. Clients use the portal URL |
 
 Replace `/s/example` with `/g/team` for a group. Private controls the direct public endpoint. An explicitly published group can serve its eligible members through its own authenticated endpoint. Manage group membership as part of its access policy.
 
@@ -112,6 +115,27 @@ Choose **Native bearer outside Access** for an endpoint when an Access app you m
 
 Switching the endpoint to another mode reviews deleting the bypass app, after which Access sign-in applies to the path again. If the bypass app's path or policy is changed in Cloudflare, synchronization blocks until you restore it. An administrator app on the exact native path is never replaced.
 
+## Publish through an MCP portal
+
+A [Cloudflare MCP server portal](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/mcp-portals/) puts several MCP servers behind one URL with one Access sign-in. It adds Code Mode, a log of each tool call, and optional DLP scanning through Gateway. For a single server that a person signs in to, Managed OAuth is simpler and tells the gateway who is calling.
+
+1. Create a mcpelevator access token. Scope it to the server or group if you publish one, or to `all` if you publish several.
+2. Under **Who can sign in**, fill in the permitted emails and redirect URIs. Then open **More options** and enter the **MCP portal hostname** and the **mcpelevator token for the MCP portal**. The portal needs its own hostname in the selected zone, for example `portal.example.com`. The public MCP hostname can't be reused, because the portal connects to the gateway through it.
+3. Set each server or group to **MCP portal** and choose **Publish**. The plugin registers each endpoint as an MCP server, creates the portal, creates an Access application for the portal and for each server, and adds the DNS record last.
+4. Once the endpoints are open, the plugin has Cloudflare load each server's tools. **Status** names any server that isn't loaded yet.
+5. Give clients `https://portal.example.com/mcp`. A selected service token works there too.
+
+When a server's tools change, the plugin syncs them again within a minute or so of the gateway seeing the new list. The gateway sees it when the server starts, so restart a server that changes its tools while running. If a sync fails, the plugin waits longer between attempts, up to an hour, because each one wakes an idle server. To retry right away, choose **Sync capabilities** in Cloudflare under **Zero Trust → Access controls → MCP Portals → MCP servers**.
+
+This version of the plugin needs a gateway that supports controller follow-ups, which means a release after 2.2.7. Older gateways refuse to install it.
+
+- **The gateway sees one caller.** Cloudflare stores the mcpelevator token and sends it with every portal request, so mcpelevator can't tell portal users apart. Use Cloudflare's portal logs for that. Don't put the built-in mcpelevator server, or a group that contains it, in portal mode. The gateway refuses an ordinary access token there, and a control token would give every portal user its owner's rights.
+- **The token still opens the native path.** Anyone holding it can call `/s/example/mcp` directly and skip the portal's sign-in. To rotate it, paste a new one, publish, then delete the old one in mcpelevator.
+- **Tool names get a prefix.** Cloudflare prefixes each tool with the server ID, which is the endpoint's slug with other characters turned into hyphens. Group IDs start with `group-`. A group's tools already carry their member's slug, so publish servers one at a time if you want short names.
+- **You can edit the portal in Cloudflare.** Servers you attach there, tool aliases, hidden tools and the Code Mode policy are kept. If another portal or MCP server already uses the hostname or ID, the plugin stops and leaves it alone.
+- **Taking endpoints out of portal mode** proposes deleting the portal, server entries and Access apps the plugin created, one review each. It keeps the portal while it has servers you attached yourself, and keeps a server entry that another portal uses. The DNS record stays. To change the portal hostname, take every endpoint out of portal mode and synchronize first.
+- **Upstream calls time out after 60 seconds.** That's Cloudflare's limit, and it includes waking an idle server.
+
 ## Ownership, recovery and security
 
 - The controller stores selected IDs, generations, private ownership records, backoff and sealed bindings in the gateway data directory. Back up the database and `env.key` together with restricted access. New targets are private. Server IDs survive slug changes. Deleting and recreating a group requires a fresh selection.
@@ -125,7 +149,7 @@ Switching the endpoint to another mode reviews deleting the bypass app, after wh
 
 ## Qualification
 
-`make test` exercises the provider planner against a simulated account. The clean-install test exercises all three account connection methods, including a PKCE code exchange, rotating refresh token, encrypted persistence and replay rejection with an offline token endpoint. It builds the actual JSON with an installed SDK, mounts it on an empty database, approves it through the public admin API, and calls a real supervised stdio MCP server via bearer, user assertion and machine assertion. It exercises group paths, identity rejection, gateway restart state, disable and file removal. The optional browser qualification opens the production dashboard in Chromium and completes the management consent callback against a simulated provider. Provider API traffic and the signing key are fixtures. Browser authorization, real edge propagation and account-specific API behavior require a live Cloudflare test account.
+`make test` exercises the provider planner against a simulated account. It covers the portal API the same way, following Cloudflare's published schema. The clean-install test exercises all three account connection methods, including a PKCE code exchange, rotating refresh token, encrypted persistence and replay rejection with an offline token endpoint. It builds the actual JSON with an installed SDK, mounts it on an empty database, approves it through the public admin API, and calls a real supervised stdio MCP server via bearer, user assertion and machine assertion. It exercises group paths, identity rejection, gateway restart state, disable and file removal. The optional browser qualification opens the production dashboard in Chromium and completes the management consent callback against a simulated provider. Provider API traffic and the signing key are fixtures. Browser authorization, real edge propagation and account-specific API behavior require a live Cloudflare test account.
 
 ```sh
 # Run from the publisher repo, with a compatible gateway source checkout available.

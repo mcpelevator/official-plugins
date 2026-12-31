@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import secrets
+import time
 from datetime import UTC, datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -15,6 +16,7 @@ API = "https://api.cloudflare.com/client/v4"
 ID = re.compile(
     r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})"
 )
+PORTAL_ORIGIN = "gateway.agents.cloudflare.com"
 TEAM = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.com")
 
 
@@ -55,7 +57,7 @@ class Cloudflare:
             self.headers = {"Authorization": "Bearer " + token}
         self.transport = build_opener(NoRedirect())
 
-    def page(self, method, path, body=None):
+    def page(self, method, path, body=None, timeout=8):
         request = Request(
             API + path,
             method=method,
@@ -66,10 +68,11 @@ class Cloudflare:
             data=None if body is None else json.dumps(body).encode(),
         )
         try:
-            with self.transport.open(request, timeout=8) as response:
-                raw = response.read(4_194_305)
+            with self.transport.open(request, timeout=timeout) as response:
+                # Portal inventories embed every synced tool definition.
+                raw = response.read(16_777_217)
                 check(
-                    len(raw) <= 4_194_304,
+                    len(raw) <= 16_777_216,
                     "Cloudflare response exceeds the supported limit.",
                 )
                 envelope = json.loads(raw)
@@ -90,8 +93,8 @@ class Cloudflare:
         check(envelope.get("success") is True, "Cloudflare declined the request.")
         return envelope
 
-    def call(self, method, path, body=None):
-        return self.page(method, path, body)["result"]
+    def call(self, method, path, body=None, timeout=8):
+        return self.page(method, path, body, timeout)["result"]
 
     def listing(self, path, **params):
         rows = []
@@ -128,7 +131,9 @@ def addresses(app):
     dests = app.get("destinations") or []
     if dests:
         return [
-            d.get("uri", "") if d.get("type") == "public" else "<private>"
+            d.get("uri", "") if d.get("type") == "public"
+            else "mcp-server:" + d["mcp_server_id"] if d.get("type") == "via_mcp_server_portal"
+            else "<private>"
             for d in dests
         ]
     return app.get("self_hosted_domains") or [app.get("domain") or ""]
@@ -164,11 +169,59 @@ def references(app):
     return [p if isinstance(p, str) else p["id"] for p in app.get("policies", [])]
 
 
+def managed_oauth(redirects, prior=None):
+    prior = prior or {}
+    return {
+        **prior,
+        "enabled": True,
+        "dynamic_client_registration": {
+            **(prior.get("dynamic_client_registration") or {}),
+            "enabled": True,
+            "allowed_uris": redirects,
+            "allow_any_on_loopback": False,
+            "allow_any_on_localhost": False,
+        },
+    }
+
+
+def portal_server_id(path):
+    """The ID prefixes every tool name in the portal, so keep it close to the slug."""
+    _, kind, slug, _ = path.split("/")
+    name = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")
+    check(name, "An endpoint slug needs a letter or digit to be used in an MCP portal.")
+    return (("group-" if kind == "g" else "") + name)[:32].strip("-")
+
+
+def portal_mapping(entry):
+    """Rewrite a portal's server entry from the response shape to the request shape."""
+    row = {k: entry[k] for k in ("server_id", "on_behalf", "default_disabled") if entry.get(k) is not None}
+    for field in ("updated_tools", "updated_prompts"):
+        items = []
+        for item in entry.get(field) or []:
+            kept = {k: item["portal_" + k] for k in ("enabled", "alias", "description")
+                    if item.get("portal_" + k) is not None}
+            if kept:
+                items.append({"name": item["name"], **kept})
+        if items:
+            row[field] = items
+    return row
+
+
+def portal_settings(portal):
+    """Everything a portal update must send back, because omitted fields can reset."""
+    keep = ("name", "hostname", "description", "code_mode", "secure_web_gateway")
+    return {
+        **{k: portal[k] for k in keep if portal.get(k) is not None},
+        "servers": [portal_mapping(s) for s in portal.get("servers") or []],
+    }
+
+
 class Manager:
     """Each invocation checkpoints at most one external mutation, then reads back next pass."""
 
     def __init__(
-        self, api, action, hostname, config, targets, registry, state, approval, continuation
+        self, api, action, hostname, config, targets, registry, state, approval, continuation,
+        portal_token="",
     ):
         self.api, self.action, self.host, self.config = api, action, hostname, config
         self.targets, self.registry = targets, registry
@@ -176,6 +229,7 @@ class Manager:
         self.ownership = self.state.setdefault("resources", {})
         self.approval = approval
         self.continuation = continuation
+        self.portal_token = portal_token
         self.creates = self.state.setdefault("pendingCreates", {})
         self.account = None
         self.choices = {}
@@ -576,51 +630,57 @@ class Manager:
             return self.result(
                 "progress", "Updated hostname ingress. Waiting for readback."
             )
-        zone = checked_id(self.config.get("zone"))
-        dns = f"/zones/{zone}/dns_records"
-        records = self.api.listing(dns, name=self.host)
-        cname = tunnel + ".cfargotunnel.com"
-        if records:
-            if not (
-                len(records) == 1
-                and records[0]["type"] == "CNAME"
-                and records[0]["content"].rstrip(".") == cname
-                and records[0].get("proxied")
-            ):
-                key = "dns:" + zone
-                check(
-                    len(records) == 1
-                    and records[0]["id"] == self.ownership.get(key, {}).get("id")
-                    and records[0]["type"] == "CNAME",
-                    "DNS conflicts with this tunnel. Existing records are preserved.",
-                )
-                record = records[0]
-                resource = "DNS record " + checked_id(record["id"])
-                self.field_change(resource, "CNAME target", record["content"].rstrip("."), cname, redacted=True)
-                self.field_change(resource, "Proxied", record.get("proxied", False), True)
-                return self.change(
-                    key,
-                    "PATCH",
-                    dns + "/" + checked_id(record["id"]),
-                    {"proxied": True, "content": cname},
-                    f"Repair owned DNS record {record['id']}.",
-                    existing=record,
-                )
-            self.creates.pop("dns:" + zone, None)
-        else:
+        return self.cname(
+            "dns:" + checked_id(self.config.get("zone")),
+            self.host,
+            tunnel + ".cfargotunnel.com",
+            "DNS conflicts with this tunnel. Existing records are preserved.",
+            f"Create proxied CNAME for {self.host} to the selected tunnel.",
+        )
+
+    def cname(self, key, host, target, conflict, description):
+        dns = f"/zones/{checked_id(self.config.get('zone'))}/dns_records"
+        records = self.api.listing(dns, name=host)
+        if not records:
             return self.change(
-                "dns:" + zone,
+                key,
                 "POST",
                 dns,
                 {
                     "type": "CNAME",
-                    "name": self.host,
-                    "content": cname,
+                    "name": host,
+                    "content": target,
                     "proxied": True,
                     "ttl": 1,
                 },
-                f"Create proxied CNAME for {self.host} to the selected tunnel.",
+                description,
             )
+        record = records[0]
+        if (
+            len(records) == 1
+            and record["type"] == "CNAME"
+            and record["content"].rstrip(".") == target
+            and record.get("proxied")
+        ):
+            self.creates.pop(key, None)
+            return None
+        check(
+            len(records) == 1
+            and record["id"] == self.ownership.get(key, {}).get("id")
+            and record["type"] == "CNAME",
+            conflict,
+        )
+        resource = "DNS record " + checked_id(record["id"])
+        self.field_change(resource, "CNAME target", record["content"].rstrip("."), target, redacted=True)
+        self.field_change(resource, "Proxied", record.get("proxied", False), True)
+        return self.change(
+            key,
+            "PATCH",
+            dns + "/" + checked_id(record["id"]),
+            {"proxied": True, "content": target},
+            f"Repair owned DNS record {record['id']}.",
+            existing=record,
+        )
 
     def application(self, target, url, policy_ids, redirects, header):
         path = self.account + "/access/apps"
@@ -630,15 +690,6 @@ class Manager:
             a for a in self.apps if a["id"] == saved.get("id") or url in addresses(a)
         ]
         check(len(matches) <= 1, "Multiple Access applications claim this path.")
-        oauth = {
-            "enabled": True,
-            "dynamic_client_registration": {
-                "enabled": True,
-                "allowed_uris": redirects,
-                "allow_any_on_loopback": False,
-                "allow_any_on_localhost": False,
-            },
-        }
         if not matches:
             body = {
                 "name": "MCP " + url,
@@ -646,7 +697,7 @@ class Manager:
                 "domain": url,
                 "policies": policy_ids,
                 "destinations": [{"type": "public", "uri": url}],
-                "oauth_configuration": oauth,
+                "oauth_configuration": managed_oauth(redirects),
             }
             if header:
                 body["read_service_tokens_from_header"] = header
@@ -665,14 +716,7 @@ class Manager:
             "Application destination was reassigned. Restore it or review ownership.",
         )
         prior = current.get("oauth_configuration") or {}
-        desired_oauth = {
-            **prior,
-            **oauth,
-            "dynamic_client_registration": {
-                **(prior.get("dynamic_client_registration") or {}),
-                **oauth["dynamic_client_registration"],
-            },
-        }
+        desired_oauth = managed_oauth(redirects, prior)
         existing_policy_ids = references(current)
         body = {
             **current,
@@ -915,6 +959,333 @@ class Manager:
         self.ownership[key] = {"id": ident, "created": True, "createdId": ident, "url": url, "links": [policy]}
         return self.result("progress", "Created the Access bypass application. Waiting for readback.")
 
+    def portal_targets(self, served):
+        """Map each portal target to its MCP server ID, after checking the portal fields."""
+        if not served:
+            return {}
+        host = self.config.get("portalHost", "").strip().lower()
+        check(
+            re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}", host),
+            "Enter a portal hostname, for example portal.example.com.",
+        )
+        check(host != self.host, "The portal needs its own hostname, separate from the public MCP hostname.")
+        check(
+            re.fullmatch(r"mcpe_[A-Za-z0-9_-]{20,200}", self.portal_token or ""),
+            "Paste a mcpelevator access token for the portal. It starts with mcpe_.",
+        )
+        check(
+            self.ownership.get("portal", {}).get("url", host) == host,
+            "The hostname of a published portal is fixed. Take every endpoint out of portal mode, "
+            "synchronize, then enter the new hostname.",
+        )
+        if "portal" not in self.ownership:
+            zone = self.api.call("GET", "/zones/" + checked_id(self.config.get("zone")))["name"]
+            check(host.endswith("." + zone.lower()), f"The portal hostname must be a subdomain of {zone}.")
+        self.portal_host = host
+        wanted = {target: portal_server_id(self.registry[target]["path"]) for target in sorted(served)}
+        check(
+            len(set(wanted.values())) == len(wanted),
+            "Two endpoints share one MCP server ID in the portal. Rename one of their slugs.",
+        )
+        return wanted
+
+    def update_portal(self, portal, servers, description):
+        if self.action != "sync":
+            return self.result("progress", description)
+        path = self.portal_api + "/portals/" + portal["id"]
+        settings = portal_settings(portal)
+        check(
+            portal_settings(self.api.call("GET", path)) == settings,
+            "Portal changed during reconciliation. Retry.",
+        )
+        self.api.call("PUT", path, {**settings, "servers": servers})
+        return self.result("progress", description)
+
+    def retire_portal(self, wanted):
+        """Withdraw servers that left portal mode or were renamed, then an empty portal."""
+        stale = {}
+        for key, saved in self.ownership.items():
+            kind, _, target = key.partition(":")
+            # A renamed slug can keep its server ID, and Cloudflare can't change a server's URL.
+            if kind == "mcpserver" and (
+                wanted.get(target) != saved["id"]
+                or saved["url"] != "https://" + self.host + self.registry[target]["path"]
+            ):
+                stale[target] = saved
+        own = self.ownership.get("portal")
+        portal = next((p for p in self.portals if own and p["id"] == own["id"]), None)
+        if portal:
+            servers = portal_settings(portal)["servers"]
+            gone = {saved["id"] for saved in stale.values()}
+            keep = [s for s in servers if s["server_id"] not in gone]
+            if not wanted and not keep and own.get("created"):
+                review = self.review(
+                    "portal",
+                    f"Delete plugin-created MCP portal {portal['id']} at https://{portal['hostname']}/mcp.",
+                    portal_settings(portal),
+                )
+                if review:
+                    return review
+                self.api.call("DELETE", self.portal_api + "/portals/" + portal["id"])
+                del self.ownership["portal"]
+                return self.result("progress", "Deleted the MCP portal.")
+            if keep != servers:
+                return self.update_portal(portal, keep, f"Detach unpublished servers from MCP portal {portal['id']}.")
+        if own and not wanted:
+            # Either already deleted, or kept because it serves servers added in Cloudflare.
+            del self.ownership["portal"]
+        app = self.ownership.get("portalapp")
+        if app and not wanted:
+            if not any(p["hostname"] == app["url"] for p in self.portals):
+                step = self.retire("portalapp")
+                if step:
+                    return step
+            # A kept portal keeps its sign-in, and a new hostname gets an application of its own.
+            self.ownership.pop("portalapp", None)
+        for target, saved in stale.items():
+            ident, app_key = saved["id"], "mcpapp:" + target
+            attached = any(s["server_id"] == ident for p in self.portals for s in p.get("servers") or [])
+            # The plugin can have created the application of a server it adopted.
+            if app_key in self.ownership and not attached:
+                step = self.retire(app_key)
+                if step:
+                    return step
+            if saved.get("created") and not attached:
+                server = next((s for s in self.mcp_servers if s["id"] == ident), None)
+                if server:
+                    review = self.review(
+                        "mcpserver:" + target,
+                        f"Delete plugin-created MCP server {ident} for {server['hostname']} from Cloudflare.",
+                        [ident, server["hostname"]],
+                    )
+                    if review:
+                        return review
+                    self.api.call("DELETE", self.portal_api + "/servers/" + ident)
+                    self.state.get("toolSync", {}).pop(ident, None)
+                    self.ownership.pop(app_key, None)
+                    del self.ownership["mcpserver:" + target]
+                    return self.result("progress", "Deleted the MCP server entry.")
+            self.ownership.pop(app_key, None)
+            del self.ownership["mcpserver:" + target]
+        return None
+
+    def mcp_server(self, target, ident):
+        key, path = "mcpserver:" + target, self.portal_api + "/servers"
+        url = "https://" + self.host + self.registry[target]["path"]
+        saved, proof = self.ownership.get(key, {}), digest(self.portal_token)
+        current = next((s for s in self.mcp_servers if s["id"] == ident), None)
+        if not current:
+            body = {
+                "id": ident,
+                "name": (self.registry[target].get("name") or ident)[:350],
+                "hostname": url,
+                "auth_type": "bearer",
+                "auth_credentials": self.portal_token,
+            }
+            prepared = self.prepare_create(key, path, body, f"Register MCP server {ident} for {url}.")
+            if prepared:
+                return prepared
+            self.api.call("POST", path, body)
+            self.creates.pop(key, None)
+            self.ownership[key] = {"id": ident, "created": True, "url": url, "proof": proof}
+            return self.result("progress", f"Registered MCP server {ident}.")
+        check(
+            current["hostname"].rstrip("/") == url and current["auth_type"] == "bearer",
+            f"MCP server ID {ident} is already used in Cloudflare with another URL or sign-in type. "
+            "Rename this endpoint's slug or remove that entry.",
+        )
+        if saved.get("id") != ident:
+            review = self.review(
+                key,
+                f"Adopt MCP server {ident} for {url}. Its stored credential is replaced with the portal's "
+                "mcpelevator token.",
+                [ident, url, current["name"]],
+            )
+            if review:
+                return review
+            self.ownership[key] = {"id": ident, "created": key in self.creates, "url": url}
+            self.creates.pop(key, None)
+            return self.result("progress", "MCP server adopted.")
+        if saved.get("proof") != proof:
+            message = f"Update the mcpelevator token stored on MCP server {ident}."
+            if self.action == "sync":
+                self.api.call("PUT", path + "/" + ident, {"auth_credentials": self.portal_token})
+                saved["proof"] = proof
+            return self.result("progress", message)
+        return None
+
+    def portal_application(self, key, kind, address, policy_ids, redirects=None):
+        """The Access application that decides who sees one portal server, or the portal itself."""
+        path, saved = self.account + "/access/apps", self.ownership.get(key, {})
+        matches = [a for a in self.apps if a["id"] == saved.get("id") or address in addresses(a)]
+        check(len(matches) <= 1, f"Multiple Access applications claim {address}.")
+        name = "MCP portal " + address
+        if not matches:
+            if kind == "mcp":
+                body = {"destinations": [{"type": "via_mcp_server_portal",
+                                          "mcp_server_id": address.partition(":")[2]}]}
+            else:
+                body = {"domain": address, "destinations": [{"type": "public", "uri": address}],
+                        "oauth_configuration": managed_oauth(redirects)}
+            body.update(name=name, type=kind, policies=policy_ids)
+            prepared = self.prepare_create(key, path, body, f"Create Access application for {address}.")
+            if prepared:
+                return prepared
+            ident = checked_id(self.api.call("POST", path, body)["id"])
+            self.creates.pop(key, None)
+            self.ownership[key] = {"id": ident, "created": True, "createdId": ident, "url": address,
+                                   "links": policy_ids}
+            return self.result("progress", f"Created Access application for {address}.")
+        ident = checked_id(matches[0]["id"])
+        current = self.api.call("GET", path + "/" + ident)
+        check(
+            current.get("type") == kind and addresses(current) == [address],
+            f"Access application {ident} for {address} has another type or extra destinations. "
+            "Review it in Cloudflare.",
+        )
+        links, desired = references(current), {**current, "policies": policy_ids}
+        resource = "Access application " + ident
+        self.field_change(resource, "Policy links", links, policy_ids)
+        if redirects is not None:
+            prior = current.get("oauth_configuration") or {}
+            desired["oauth_configuration"] = managed_oauth(redirects, prior)
+            dcr = prior.get("dynamic_client_registration") or {}
+            self.field_change(resource, "Managed OAuth enabled", prior.get("enabled", False), True)
+            self.field_change(resource, "Allowed redirect URIs", dcr.get("allowed_uris") or [], redirects)
+        # Removing an administrator-added policy link requires another explicit review.
+        if saved.get("id") != ident or set(links) - set(saved.get("links", [])) - set(policy_ids):
+            review = self.review(
+                key,
+                f"Manage Access application {ident} for {address}. Current policy links {links}; "
+                f"selected links {policy_ids}.",
+                [current, policy_ids, redirects],
+            )
+            if review:
+                return review
+            if saved.get("id") != ident:
+                created = key in self.creates and current.get("name") == name
+                saved = {"id": ident, "created": created, **({"createdId": ident} if created else {})}
+            saved.update(url=address, links=links)
+            self.ownership[key] = saved
+            self.creates.pop(key, None)
+            if links != policy_ids:
+                # The approval covers this exact update, so apply it in the same pass.
+                self.api.call("PUT", path + "/" + ident, desired)
+                saved["links"] = policy_ids
+            return self.result("progress", "Application management approved.")
+        # Responses expand policy links into objects, so compare their IDs.
+        if links != policy_ids or desired.get("oauth_configuration") != current.get("oauth_configuration"):
+            if self.action == "sync":
+                check(
+                    self.api.call("GET", path + "/" + ident) == current,
+                    "Application changed during reconciliation. Retry.",
+                )
+                self.api.call("PUT", path + "/" + ident, desired)
+                saved["links"] = policy_ids
+            return self.result("progress", f"Update sign-in settings on {ident} for {address}.")
+        saved["links"] = policy_ids
+        saved.setdefault("initialSettings", extra_app_settings(current))
+        return None
+
+    def portal(self, wanted):
+        host, path = self.portal_host, self.portal_api + "/portals"
+        ident = "mcpe-" + digest([self.host, host])[:16]
+        own = self.ownership.get("portal", {})
+        managed = {i: {"server_id": i, "on_behalf": False} for i in wanted.values()}
+        matches = [p for p in self.portals if p["hostname"] == host or p["id"] in (ident, own.get("id"))]
+        check(len(matches) <= 1, "Several MCP portals claim this hostname or ID.")
+        if not matches:
+            check(len(managed) <= 120, "Cloudflare allows 120 servers in one MCP portal.")
+            body = {"id": ident, "name": host, "hostname": host, "servers": list(managed.values())}
+            prepared = self.prepare_create("portal", path, body, f"Create MCP portal at https://{host}/mcp.")
+            if prepared:
+                return prepared
+            self.api.call("POST", path, body)
+            self.creates.pop("portal", None)
+            self.ownership["portal"] = {"id": ident, "created": True, "url": host}
+            return self.result("progress", "Created the MCP portal.")
+        current = matches[0]
+        check(
+            current["id"] in (ident, own.get("id")) and current["hostname"] == host,
+            "Another MCP portal uses this hostname, or this portal moved. Choose a different portal hostname.",
+        )
+        if own.get("id") != current["id"]:
+            review = self.review(
+                "portal", f"Adopt MCP portal {current['id']} at https://{host}/mcp.", portal_settings(current)
+            )
+            if review:
+                return review
+            self.ownership["portal"] = {"id": current["id"], "created": "portal" in self.creates, "url": host}
+            self.creates.pop("portal", None)
+            return self.result("progress", "MCP portal adopted.")
+        # Servers an administrator attached in Cloudflare, and every tool override, stay as they are.
+        servers = portal_settings(current)["servers"]
+        desired = [
+            {**s, "on_behalf": False} if managed.pop(s["server_id"], None) and s.get("on_behalf") else s
+            for s in servers
+        ] + list(managed.values())
+        if desired != servers:
+            check(len(desired) <= 120, "Cloudflare allows 120 servers in one MCP portal.")
+            return self.update_portal(current, desired, f"Update the servers attached to MCP portal {current['id']}.")
+        return None
+
+    def unsynced(self, wanted):
+        """Portal servers whose tools Cloudflare hasn't loaded, or that changed since."""
+        states = {s["id"]: s.get("status") for s in self.mcp_servers}
+        due = []
+        for target, ident in wanted.items():
+            tools = self.registry[target].get("tools", "")
+            saved = self.state.get("toolSync", {}).get(ident, {})
+            current = states.get(ident) == "ready" and (not tools or saved.get("tools") == tools)
+            if ident in states and not current and time.time() >= saved.get("retry", 0):
+                due.append((ident, tools))
+        return due
+
+    def sync_tools(self):
+        """Runs while the routes are open. Failures only delay the next attempt."""
+        started = time.monotonic()
+        wanted = {t: portal_server_id(self.registry[t]["path"]) for t, mode in self.targets.items() if mode == "portal"}
+        servers = f"/accounts/{checked_id(self.config.get('account'))}/access/ai-controls/mcp/servers"
+        self.mcp_servers = self.api.listing(servers)
+        due = self.unsynced(wanted)
+        synced = {k: v for k, v in self.state.get("toolSync", {}).items() if k in wanted.values()}
+        self.state["toolSync"] = synced
+        for ident, tools in due:
+            # The gateway allows 30 seconds. The rest go in the next follow-up.
+            if time.monotonic() - started > 8:
+                break
+            try:
+                done = self.api.call("POST", f"{servers}/{ident}/sync", timeout=15).get("status") == "ready"
+            except Stop:
+                done = False
+            if done:
+                synced[ident] = {"tools": tools}
+            else:
+                failures = synced.get(ident, {}).get("failures", 0) + 1
+                # Every attempt wakes an idle server, so back off to an hour.
+                synced[ident] = {"failures": failures, "retry": time.time() + min(3600, 60 * 2 ** min(failures, 6))}
+        return self.result("ready", "Tool sync finished.")
+
+    def publish_portal(self, wanted, policy_ids, redirects):
+        for target, ident in wanted.items():
+            step = self.mcp_server(target, ident) or self.portal_application(
+                "mcpapp:" + target, "mcp", "mcp-server:" + ident, policy_ids
+            )
+            if step:
+                return step
+        # DNS comes last, so the hostname never resolves before its sign-in policy exists.
+        return (
+            self.portal(wanted)
+            or self.portal_application("portalapp", "mcp_portal", self.portal_host, policy_ids, redirects)
+            or self.cname(
+                "dns-portal:" + self.config["zone"],
+                self.portal_host,
+                PORTAL_ORIGIN,
+                "DNS already has a different record for the portal hostname. Existing records are preserved.",
+                f"Create proxied CNAME for the MCP portal at {self.portal_host}.",
+            )
+        )
+
     def reconcile(self):
         if self.action == "discover":
             return self.discover()
@@ -961,13 +1332,15 @@ class Manager:
             "Use a dedicated X- header or Authorization for single-header Service Auth.",
         )
         selected = {k for k, v in self.targets.items() if v in ("oauth", "both")}
+        served = {k for k, v in self.targets.items() if v == "portal"}
         check(
-            not selected or (emails and redirects),
-            "Managed OAuth requires identity emails and allowed redirect URIs.",
+            not (selected or served) or (emails and redirects),
+            "Managed OAuth and MCP portals require identity emails and allowed redirect URIs.",
         )
+        wanted = self.portal_targets(served)
         self.apps = self.api.listing(self.account + "/access/apps")
         self.app_ids = {
-            v["id"] for k, v in self.ownership.items() if k.startswith(("app:", "bypass:"))
+            v["id"] for k, v in self.ownership.items() if k.startswith(("app:", "bypass:", "mcpapp:", "portalapp"))
         }
         for key in list(self.ownership):
             kind, _, target = key.partition(":")
@@ -977,11 +1350,18 @@ class Manager:
                 step = self.retire(key)
                 if step:
                     return step
+        self.portal_api = self.account + "/access/ai-controls/mcp"
+        if wanted or any(k.startswith(("mcpserver:", "portal")) for k in self.ownership):
+            self.mcp_servers = self.api.listing(self.portal_api + "/servers")
+            self.portals = self.api.listing(self.portal_api + "/portals")
+            step = self.retire_portal(wanted)
+            if step:
+                return step
         token = None
         policy_ids = []
-        if selected or "bypass" in self.targets.values():
+        if selected or wanted or "bypass" in self.targets.values():
             self.policies = self.api.listing(self.account + "/access/policies")
-        if selected:
+        if selected or wanted:
             token, step = self.token()
             if step:
                 return step
@@ -1000,12 +1380,20 @@ class Manager:
                     return step
                 policy_ids.append(service)
             policy_ids.append(allow)
+        if wanted:
+            step = self.publish_portal(wanted, policy_ids, redirects)
+            if step:
+                return step
 
         endpoints, recipes = [], {}
+        pair = {
+            "CF-Access-Client-Id": "<CF_CLIENT_ID>",
+            "CF-Access-Client-Secret": "<CF_CLIENT_SECRET>",
+        }
         for target, mode in sorted(self.targets.items()):
             path = self.registry[target]["path"]
             url = "https://" + self.host
-            if mode in ("both", "bearer", "bypass"):
+            if mode in ("both", "bearer", "bypass", "portal"):
                 # Every Access app counts except this endpoint's own exemption.
                 own = self.ownership.get("bypass:" + target, {}).get("id")
                 covering = [
@@ -1013,6 +1401,10 @@ class Manager:
                     if app["id"] != own
                     and any(overlaps(domain, self.host + path) for domain in addresses(app))
                 ]
+                check(
+                    not covering or mode != "portal",
+                    "An Access application covers the path the MCP portal connects to. Narrow it.",
+                )
                 check(
                     not covering or mode == "bypass",
                     "An Access application also covers a native bearer path. Narrow it, or choose "
@@ -1023,9 +1415,10 @@ class Manager:
                     if step:
                         return step
                 endpoints.append({"path": path, "target": target, "auth": "bearer"})
-                recipes[path + " bearer"] = recipe(
-                    url + path, {"Authorization": "Bearer <MCPE_TOKEN>"}
-                )
+                if mode != "portal":
+                    recipes[path + " bearer"] = recipe(
+                        url + path, {"Authorization": "Bearer <MCPE_TOKEN>"}
+                    )
             if mode not in ("both", "oauth"):
                 continue
             alias = "/access" + path
@@ -1059,10 +1452,6 @@ class Manager:
             )
             recipes[alias + " OAuth"] = recipe(url + alias)
             if token:
-                pair = {
-                    "CF-Access-Client-Id": "<CF_CLIENT_ID>",
-                    "CF-Access-Client-Secret": "<CF_CLIENT_SECRET>",
-                }
                 recipes[alias + " Service Auth"] = recipe(url + alias, pair)
                 if header:
                     recipes[alias + " single header"] = recipe(
@@ -1072,11 +1461,29 @@ class Manager:
         step = self.revoke_token()
         if step:
             return step
+        message = f"Verified {len(endpoints)} endpoints on {self.host}."
+        follow_up = False
+        if wanted:
+            portal = f"https://{self.portal_host}/mcp"
+            recipes["MCP portal OAuth"] = recipe(portal)
+            if token:
+                recipes["MCP portal Service Auth"] = recipe(portal, pair)
+            # Cloudflare reads tools through the routes this result opens, so ask to be called again.
+            follow_up = bool(self.unsynced(wanted))
+            states = {s["id"]: s.get("status") for s in self.mcp_servers}
+            missing = sorted(ident for ident in wanted.values() if states.get(ident) != "ready")
+            if missing:
+                message += (
+                    " Cloudflare hasn't loaded tools for " + ", ".join(missing[:10])
+                    + (f" and {len(missing) - 10} more" if len(missing) > 10 else "")
+                    + " yet. The plugin keeps retrying. If this stays, check that the server runs."
+                )
         return self.result(
             "ready",
-            f"Verified {len(endpoints)} endpoints on {self.host}.",
+            message,
             endpoints=endpoints,
             recipes=recipes,
+            followUp=follow_up,
         )
 
 
@@ -1094,7 +1501,10 @@ def reconcile(
             state,
             approval,
             continuation,
+            credentials.get("portalToken", ""),
         )
+        if action == "published":
+            return manager.sync_tools()
         result = manager.reconcile()
         if action == "preview" or result["status"] == "review":
             planned = manager.changes.copy()
@@ -1102,6 +1512,8 @@ def reconcile(
                 path = registry[target]["path"]
                 if mode in ("bearer", "both"):
                     planned.append(f"Native bearer · https://{hostname}{path}")
+                if mode == "portal":
+                    planned.append(f"MCP portal · https://{config.get('portalHost', '')}/mcp serves {path}")
                 if mode == "bypass":
                     planned.append(f"Native bearer outside Access · https://{hostname}{path}")
                 if mode in ("oauth", "both"):
