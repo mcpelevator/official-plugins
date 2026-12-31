@@ -267,7 +267,7 @@ class Manager:
 
     def review(self, key, description, snapshot):
         fingerprint = digest([self.account, self.host, key, description, snapshot])
-        if self.action != "sync" or self.approval != fingerprint:
+        if self.action not in ("sync", "teardown") or self.approval != fingerprint:
             return self.result("review", description, review=fingerprint)
         return None
 
@@ -990,7 +990,7 @@ class Manager:
         return wanted
 
     def update_portal(self, portal, servers, description):
-        if self.action != "sync":
+        if self.action not in ("sync", "teardown"):
             return self.result("progress", description)
         path = self.portal_api + "/portals/" + portal["id"]
         settings = portal_settings(portal)
@@ -1286,6 +1286,152 @@ class Manager:
             )
         )
 
+    def teardown_plan(self):
+        """What this installation created and still owns, in deletion order, and what stays."""
+        own, plan, kept = self.ownership, [], []
+        self.portal_api = self.account + "/access/ai-controls/mcp"
+        apps_path, policies_path = self.account + "/access/apps", self.account + "/access/policies"
+
+        def remove(key, line, snapshot, path=None, act=None):
+            plan.append((key, line, digest([line, snapshot]), act or (lambda: self.api.call("DELETE", path))))
+
+        for key, saved in own.items():
+            if not saved.get("created") and not key.startswith("tunnel:"):
+                kept.append(f"{key.partition(':')[0]} {saved['id']}, which existed before")
+        kept += [f"anything left by an interrupted create ({key.partition(':')[0]}). Check Cloudflare"
+                 for key in self.creates]
+
+        servers, portals = [], []
+        if any(key.startswith(("portal", "mcpserver:")) for key in own):
+            servers = self.api.listing(self.portal_api + "/servers")
+            portals = self.api.listing(self.portal_api + "/portals")
+        saved = own.get("portal", {})
+        ours = {v["id"] for k, v in own.items() if k.startswith("mcpserver:")}
+        portal = next((p for p in portals if p["id"] == saved.get("id")), None)
+        attached = portal_settings(portal)["servers"] if portal else []
+        outside = [s for s in attached if s["server_id"] not in ours]
+        keep_portal = bool(portal and (outside or not saved.get("created")))
+        elsewhere = {s["server_id"] for p in portals if p is not portal for s in p.get("servers") or []}
+
+        # The public route closes first, so nothing is reachable while its sign-in goes away.
+        for key in [k for k in own if k.startswith("tunnel:")]:
+            path = f"{self.account}/cfd_tunnel/{checked_id(own[key]['id'])}/configurations"
+            try:
+                observed = self.api.call("GET", path)
+            except Stop as exc:
+                if exc.http_status == 404:
+                    continue
+                raise
+            config = observed.get("config") or {}
+            rules = config.get("ingress") or []
+            rule = next((r for r in rules if r.get("hostname") == self.host and not r.get("path")), None)
+            if rule:
+                def withdraw(path=path, observed=observed, config=config, rules=rules, rule=rule):
+                    check(self.api.call("GET", path) == observed, "Tunnel changed during removal. Retry.")
+                    self.api.call("PUT", path, {"config": {**config, "ingress": [r for r in rules if r is not rule]}})
+
+                remove(key, f"Tunnel route for {self.host}", rule, act=withdraw)
+
+        portal_host = (saved.get("url") or own.get("portalapp", {}).get("url")
+                       or self.config.get("portalHost", "").strip().lower())
+        for kind, host in (("dns", self.host), ("dns-portal", portal_host)):
+            for key in [k for k in own if k.partition(":")[0] == kind and own[k].get("created") and host]:
+                path = f"/zones/{checked_id(key.partition(':')[2])}/dns_records"
+                record = next((d for d in self.api.listing(path, name=host) if d["id"] == own[key]["id"]), None)
+                if record and kind == "dns-portal" and keep_portal:
+                    kept.append(f"DNS record for {host}, which the portal still uses")
+                elif record:
+                    remove(key, f"DNS record for {host}", [record["type"], record["content"]],
+                           path + "/" + checked_id(record["id"]))
+
+        if portal and not keep_portal:
+            remove("portal", f"MCP portal at https://{portal['hostname']}/mcp", portal_settings(portal),
+                   self.portal_api + "/portals/" + portal["id"])
+        elif portal:
+            kept.append(f"MCP portal {portal['hostname']}, which serves servers added outside the plugin or existed before")
+            if len(outside) != len(attached):
+                remove("portal", f"This plugin's servers from MCP portal {portal['hostname']}",
+                       sorted(s["server_id"] for s in attached if s["server_id"] in ours),
+                       act=lambda: self.update_portal(portal, outside, "Detached this plugin's servers."))
+
+        removed = set()
+        self.apps = self.api.listing(apps_path)
+        for key in [k for k in own if k.startswith(("portalapp", "mcpapp:", "app:", "bypass:")) and own[k].get("created")]:
+            app = own[key]
+            if not any(a["id"] == app["id"] for a in self.apps):
+                continue
+            path = apps_path + "/" + checked_id(app["id"])
+            current = self.api.call("GET", path)
+            server = own.get("mcpserver:" + key.partition(":")[2], {}).get("id") if key.startswith("mcpapp:") else None
+            if (app.get("createdId") != app["id"] or addresses(current) != [app.get("url")]
+                    or (key == "portalapp" and keep_portal) or server in elsewhere):
+                kept.append(f"Access application {app['id']}, which is still in use or changed outside the plugin")
+                continue
+            removed.add(app["id"])
+            remove(key, f"Access application for {app['url']}",
+                   [sorted(references(current)), extra_app_settings(current)], path)
+
+        for key in [k for k in own if k.startswith("mcpserver:") and own[k].get("created")]:
+            server = next((s for s in servers if s["id"] == own[key]["id"]), None)
+            if server and server["id"] in elsewhere:
+                kept.append(f"MCP server {server['id']}, which another portal uses")
+            elif server:
+                remove(key, f"MCP server {server['id']} for {server['hostname']}", server["hostname"],
+                       self.portal_api + "/servers/" + server["id"])
+
+        policies = {}
+        if any(k in ("human", "machine", "bypass") or k.startswith("token:") for k in own):
+            policies = {p["id"]: p for p in self.api.listing(policies_path)}
+        for key in ("human", "machine", "bypass"):
+            policy = policies.get(own.get(key, {}).get("id")) if own.get(key, {}).get("created") else None
+            if not policy:
+                continue
+            if any(policy["id"] in references(a) and a["id"] not in removed for a in self.apps):
+                kept.append(f"Access policy {policy['name']}, which another application uses")
+                continue
+            del policies[policy["id"]]
+            remove(key, f"Access policy {policy['name']}", [policy.get("decision"), policy.get("include")],
+                   policies_path + "/" + checked_id(policy["id"]))
+
+        issued = [v["id"] for k, v in own.items() if k.startswith("token:") and v.get("created")]
+        if issued:
+            path = self.account + "/access/service_tokens"
+            live = {t["id"]: t for t in self.api.listing(path)}
+            used = json.dumps([self.api.call("GET", policies_path + "/" + checked_id(i)) for i in policies])
+            for ident in issued:
+                if ident in live and ident in used:
+                    kept.append(f"Service token {live[ident]['name']}, which another policy uses")
+                elif ident in live:
+                    remove("token:" + ident, f"Service token {live[ident]['name']}", ident,
+                           path + "/" + checked_id(ident))
+        return plan, kept
+
+    def teardown(self):
+        """Delete one resource per pass. A single review covers the exact list shown."""
+        if not self.ownership and not self.creates:
+            return self.result("ready", "Nothing to remove from Cloudflare.")
+        self.account = "/accounts/" + checked_id(self.config.get("account"))
+        plan, kept = self.teardown_plan()
+        marks = {key: mark for key, _, mark, _ in plan}
+        approved = self.state.get("teardown", {})
+        if any(approved.get(key) != mark for key, mark in marks.items()):
+            review = self.review(
+                "teardown",
+                f"Delete {len(plan)} thing{'s' if len(plan) != 1 else ''} this plugin created in Cloudflare. "
+                "The list is under Proposed changes.",
+                [marks, kept],
+            )
+            if review:
+                listed = ["Delete · " + line for _, line, _, _ in plan] + ["Keep · " + line for line in kept]
+                review["preview"] = [line[:600] for line in listed[:512]]
+                return review
+            self.state["teardown"] = marks
+        if not plan:
+            return self.result("ready", "Everything this plugin created in Cloudflare is gone.")
+        _, line, _, act = plan[0]
+        act()
+        return self.result("progress", f"Removed: {line}. {len(plan) - 1} left."[:1024])
+
     def reconcile(self):
         if self.action == "discover":
             return self.discover()
@@ -1490,6 +1636,9 @@ class Manager:
 def reconcile(
     action, hostname, config, targets, registry, state, approval, credentials, continuation=""
 ):
+    if action == "sync":
+        # Publishing again ends a removal, so a later one needs its own review.
+        state.pop("teardown", None)
     try:
         manager = Manager(
             Cloudflare(credentials.get("apiToken")),
@@ -1505,6 +1654,8 @@ def reconcile(
         )
         if action == "published":
             return manager.sync_tools()
+        if action == "teardown":
+            return manager.teardown()
         result = manager.reconcile()
         if action == "preview" or result["status"] == "review":
             planned = manager.changes.copy()

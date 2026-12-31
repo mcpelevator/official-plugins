@@ -828,6 +828,63 @@ class Reconciliation(unittest.TestCase):
         self.converge()
         self.assertEqual(len(self.cloud.collections[APP]), 1)
 
+    def teardown(self):
+        """Approve the one review, then run to the end."""
+        review = self.step("teardown")
+        self.assertEqual(review["status"], "review", review["message"])
+        writes = len(self.cloud.writes)
+        self.assertEqual(self.step("teardown")["status"], "review")
+        self.assertEqual(len(self.cloud.writes), writes)
+        result = self.step("teardown", approval=review["review"])
+        for _ in range(35):
+            if result["status"] != "progress":
+                return review, result
+            result = self.step("teardown")
+        self.fail("Teardown did not finish")
+
+    def test_teardown_removes_everything_the_plugin_created(self):
+        before = json.dumps(self.cloud.config["config"])
+        self.targets = {"id1": "portal", "group:lab:1": "both"}
+        self.config.update(portalHost=PORTAL, newToken="robot")
+        self.converge()
+        self.assertTrue(all(self.cloud.collections.values()))
+        review, result = self.teardown()
+        self.assertEqual(result["status"], "ready")
+        self.assertFalse(any("Keep" in line for line in review["preview"]), review["preview"])
+        self.assertEqual({k: len(v) for k, v in self.cloud.collections.items()}, dict.fromkeys(self.cloud.collections, 0))
+        self.assertEqual(json.dumps(self.cloud.config["config"]), before)
+        # The public route goes before anything that protects it.
+        self.assertTrue(review["preview"][0].startswith("Delete · Tunnel route"))
+        # Publishing again starts over, and the old approval doesn't carry into the next removal.
+        self.converge()
+        self.assertEqual(self.step("teardown")["status"], "review")
+
+    def test_teardown_keeps_adopted_and_shared_resources(self):
+        self.targets = {"id1": "portal"}
+        self.config["portalHost"] = PORTAL
+        self.converge()
+        cloud = self.cloud.collections
+        cloud[SERVERS]["outside"] = {"id": "outside", "name": "o", "hostname": "https://o.example/mcp", "auth_type": "none"}
+        portal = next(iter(cloud[PORTALS].values()))
+        portal["servers"].append({"server_id": "outside"})
+        policy = self.state["resources"]["human"]["id"]
+        cloud[APP]["other"] = {"id": "0" * 32, "type": "self_hosted", "domain": "other.example.test", "policies": [policy]}
+        review, result = self.teardown()
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual([s["server_id"] for s in next(iter(cloud[PORTALS].values()))["servers"]], ["outside"])
+        self.assertEqual(set(cloud[SERVERS]), {"outside"})
+        self.assertIn(policy, cloud[POLICY])
+        self.assertEqual([d["name"] for d in cloud[DNS].values()], [PORTAL])
+        self.assertIn(PORTAL, [a["domain"] for a in cloud[APP].values() if "domain" in a])
+        self.assertTrue(any(line.startswith("Keep · MCP portal") for line in review["preview"]))
+
+    def test_teardown_asks_again_when_something_changed_after_the_approval(self):
+        self.converge()
+        review = self.step("teardown")
+        self.assertEqual(self.step("teardown", approval=review["review"])["status"], "progress")
+        next(iter(self.cloud.collections[APP].values()))["session_duration"] = "1h"
+        self.assertEqual(self.step("teardown")["status"], "review")
+
     def test_tunnel_review_shows_managed_ingress_fields_and_hides_previous_origin_details(self):
         self.cloud.config["config"]["ingress"].insert(0, {
             "hostname": HOST, "service": "http://old.example.test/private-origin-value",
